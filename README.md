@@ -17,7 +17,7 @@ Two **ATmega32U4** microcontrollers share a USB connection through an onboard hu
 - **U1 ↔ U2:** UART at **500,000 baud**.
 - **USB connectivity:** USB-C connection through an onboard USB 2.0 hub, allowing both microcontrollers to communicate with the PC over a single cable.
 
-The KiCad design comprises the main board, right-hand board, right joystick board, and USB board.
+The KiCad design comprises the main board (1), right-hand board (2), right joystick board (3), and USB board (4).
 
 ## Controls
 
