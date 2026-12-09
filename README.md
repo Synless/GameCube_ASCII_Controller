@@ -1,5 +1,9 @@
 # GameCube ASCII Controller
 
+<img width="1053" height="660" alt="github_logo_small" src="https://github.com/user-attachments/assets/fe7297c7-e728-4022-a4dd-459cdec2e289" />
+
+## 
+
 Custom PCBs and firmware for a PC-compatible **GameCube ASCII Keyboard Controller** that combines a keyboard, mouse, and Xbox 360-compatible gamepad.
 
 [Project page](https://synless.fr/gc_ascii_controller.html)
