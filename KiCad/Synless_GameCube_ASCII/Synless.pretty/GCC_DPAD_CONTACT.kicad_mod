@@ -1,0 +1,17 @@
+(footprint "GCC_DPAD_CONTACT"
+  (version 20240108)
+  (generator "pcbnew")
+  (layer "F.Cu")
+  (property "Reference" "REF**" (at 0 -5 0) (layer "F.SilkS")
+    (effects (font (size 0.9 0.9) (thickness 0.15))))
+  (property "Value" "GCC_DPAD_CONTACT" (at 0 5 0) (layer "F.Fab") hide
+    (effects (font (size 0.9 0.9) (thickness 0.15))))
+  (fp_circle (center 0 0) (end 4.1 0)
+    (stroke (width 0.20) (type default)) (fill none) (layer "F.SilkS"))
+  (fp_line (start 0 -3.7) (end 0 3.7)
+    (stroke (width 0.15) (type default)) (layer "F.SilkS"))
+  (pad "1" smd roundrect (at -2.05 0) (size 3.60 7.40)
+    (layers "F.Cu" "F.Mask") (roundrect_rratio 0.45))
+  (pad "2" smd roundrect (at 2.05 0) (size 3.60 7.40)
+    (layers "F.Cu" "F.Mask") (roundrect_rratio 0.45))
+)

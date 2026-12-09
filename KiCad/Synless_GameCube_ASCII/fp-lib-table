@@ -1,0 +1,7 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "Synless") (type "KiCad") (uri "${KIPRJMOD}/Synless.pretty") (options "") (descr "Synless custom footprints"))
+	(lib (name "PhobGCC_Footprints") (type "KiCad") (uri "${KIPRJMOD}/PhobGCC_Footprints.pretty") (options "") (descr ""))
+	(lib (name "JLC_FFC_1mm") (type "KiCad") (uri "${KIPRJMOD}/JLC_FFC_1mm.pretty") (options "") (descr ""))
+	(lib (name "Synless_FE1_1s") (type "KiCad") (uri "${KIPRJMOD}/Synless_FE1_1s.pretty") (options "") (descr ""))
+)
