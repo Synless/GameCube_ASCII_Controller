@@ -1,2 +1,61 @@
-# GameCube_ASCII_Controller
-GameCube ASCII Controller keyboard/mouse/controller retrofit
+# GameCube ASCII Controller
+
+Custom PCBs and firmware for a PC-compatible **GameCube ASCII Keyboard Controller** that combines a keyboard, mouse, and Xbox 360-compatible gamepad.
+
+[Project page](https://synless.fr/gc_ascii_controller.html)
+
+## Hardware
+
+Two **ATmega32U4** microcontrollers share a USB connection through an onboard hub:
+
+- **U1 — Arduino / XInput:** GameCube buttons, analog sticks, triggers, left rumble motor, and RGB LEDs.
+- **U2 — QMK:** keyboard matrix (MCP23017 I²C expander), mouse controls, and mode switching.
+- **U1 ↔ U2:** UART at **500,000 baud**.
+- **USB connectivity:** USB-C connection through an onboard USB 2.0 hub, allowing both microcontrollers to communicate with the PC over a single cable.
+
+The KiCad design comprises the main board, right-hand board, right joystick board, and USB board.
+
+## Controls
+
+The device starts in **QMK / mouse mode**.
+
+| Control | QMK / Mouse mode | XInput mode |
+| --- | --- | --- |
+| Left stick | Mouse pointer | Xbox left stick |
+| C-stick | Vertical / horizontal scrolling | Xbox right stick |
+| GameCube A / B / Z | Left / right / middle mouse click | Xbox A / B / RB |
+| GameCube X / Y | Browser forward / back | Xbox X / Y |
+| GameCube Start | Play / pause | Xbox Start |
+| D-pad | Arrow keys | Xbox D-pad |
+| Analog triggers | — | Xbox left / right trigger |
+| **Fn + Caps Lock** | Switch to XInput | Switch to QMK / mouse |
+| **Fn + Henkan** (first key right of Space) | U2 / QMK bootloader | U2 / QMK bootloader |
+| **Fn + Katakana/Hiragana** (second key right of Space) | U1 / Arduino bootloader | U1 / Arduino bootloader |
+
+The physical keyboard continues to work in both modes.
+
+## Firmware and flashing
+
+**U2 — QMK:** Copy the keyboard folder into the QMK firmware `keyboards/` directory, then build or flash:
+
+```sh
+qmk compile -kb synless_gamecube_ascii -km default
+qmk flash -kb synless_gamecube_ascii -km default
+```
+
+**U1 — Arduino:** Open the supplied `.ino` sketch in Arduino IDE, using the **Arduino Leonardo XInput** board package and [ArduinoXInput](https://github.com/dmadison/ArduinoXInput).
+
+### Bootloader and fuses
+
+The U2 ATmega32U4 uses the **Caterina (Arduino Leonardo) bootloader**. For this tested board, the working fuse settings include:
+
+| Fuse | Value | Note |
+| --- | --- | --- |
+| **High fuse** | **`0x98`** | BOOTRST enabled; required for Fn + Henkan software bootloader entry |
+| Extended fuse | `0xF3` | Value read from the working U2 |
+
+The original high-fuse value `0x99` caused the software bootloader shortcut to reset directly into QMK. Changing **only BOOTRST** (`0x99` → `0x98`) fixed it. Preserve the other fuse settings unless you have verified your hardware configuration. Fresh microcontrollers also need the appropriate bootloader programmed via ISP (for example, with Atmel-ICE).
+
+## Hardware files
+
+Editable KiCad schematics and PCB layouts are provided for modification. Regenerate Gerber, drill, BOM, and assembly files from the latest design before manufacturing.
