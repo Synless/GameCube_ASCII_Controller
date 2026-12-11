@@ -1,6 +1,7 @@
 # GameCube ASCII Controller
 
-<img width="1053" height="660" alt="github_logo_small" src="https://github.com/user-attachments/assets/fe7297c7-e728-4022-a4dd-459cdec2e289" />
+<img width="1024" height="800" alt="logo_small" src="https://github.com/user-attachments/assets/ec5ddac0-b8ef-4f4f-8d58-f83e0091a84c" />
+
 
 ## 
 
