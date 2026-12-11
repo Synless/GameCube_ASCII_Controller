@@ -17,8 +17,10 @@
 //   MODE,QMK
 //   MODE,XINPUT
 //
-// Right rumble motor (PB7): mode-change feedback only.
-// Left rumble motor (PE6): always OFF; no game-controlled rumble.
+// Both motors provide mode-change feedback and host-controlled XInput rumble.
+// Right (PB7): Timer1 PWM, capped at 10% duty cycle to balance the motors.
+// Left (PE6): Timer3 software PWM, up to full power.
+// Mode-change pulses take priority; host rumble works only in XInput mode.
 
 // ============================================================
 // ============================================================
@@ -36,7 +38,12 @@ constexpr uint16_t TRIGGER_DEADZONE = 12;
 constexpr uint16_t TRIGGER_REPORT_STEP = 4;
 constexpr uint16_t XINPUT_REPORT_MS = 10;
 
-// One-shot mode-change haptics (full strength).
+// One-shot mode-change haptics.
+constexpr uint8_t RIGHT_RUMBLE_POWER_PERCENT = 10; // Tested balance: right at 10%, left at 100%.
+// Timer3: 16 MHz / 8 / (2047 + 1) = ~977 Hz software PWM on PE6.
+constexpr uint16_t LEFT_RUMBLE_PWM_TOP = 2047;
+// PB7/OC1C also runs at ~977 Hz (Timer1 Fast PWM, 8-bit, prescaler 64).
+constexpr uint8_t RIGHT_RUMBLE_MAX_DUTY = (256UL * RIGHT_RUMBLE_POWER_PERCENT) / 100UL;
 constexpr uint16_t RUMBLE_XINPUT_ON1_MS = 50;
 constexpr uint16_t RUMBLE_XINPUT_GAP_MS = 40;
 constexpr uint16_t RUMBLE_XINPUT_ON2_MS = 50;
@@ -107,9 +114,10 @@ uint32_t lastXInputReport = 0;
 // this prototype before the OperatingMode enum is defined.
 void setOperatingMode(OperatingMode newMode);
 
-// Mode-change feedback runs only on the right motor (PB7).
-void startRightRumblePattern(OperatingMode newMode);
-void updateRightRumble();
+// Both motors support mode-change feedback and XInput host rumble.
+void startModeRumblePattern(OperatingMode newMode);
+void updateModeRumble();
+void onXInputReceive(uint8_t packetType);
 
 // ============================================================
 // ANALOG INPUTS
@@ -314,8 +322,8 @@ void setOperatingMode(OperatingMode newMode)
     }
 
     operatingMode = newMode;
-    // One-shot tactile confirmation on the right motor only.
-    startRightRumblePattern(newMode);
+    // One-shot tactile confirmation on both motors.
+    startModeRumblePattern(newMode);
 
     if (operatingMode == MODE_QMK)
     {
@@ -350,7 +358,7 @@ void snapshotPacingDelay()
     const uint32_t start = millis();
     while ((uint32_t)(millis() - start) < 10UL)
     {
-        updateRightRumble();
+        updateModeRumble();
         delay(1);
     }
 }
@@ -404,6 +412,8 @@ void sendFullState()
 void enterU1Bootloader()
 {
     cli();
+    // Disconnect hardware PWM first so PB7 can be driven LOW.
+    TCCR1A &= (uint8_t)~(_BV(COM1C1) | _BV(COM1C0));
     // Keep both rumble motors OFF when entering the bootloader.
     PORTB &= (uint8_t)~_BV(PB7);
     PORTE &= (uint8_t)~_BV(PE6);
@@ -929,11 +939,18 @@ void updateLeds()
 }
 
 // ============================================================
-// RIGHT RUMBLE: MODE-CHANGE FEEDBACK ONLY (PB7)
+// BOTH RUMBLE MOTORS: MODE FEEDBACK + XINPUT HOST RUMBLE
 // ============================================================
-// Right motor transistor: PB7 HIGH = ON, LOW = OFF.
-// The left motor (PE6) stays OFF. No USB/XInput rumble callback.
-// Pulse timing is non-blocking and also runs during UART snapshots.
+// Right PB7/OC1C: Timer1 hardware PWM, duty capped at 10%.
+// Left PE6: Timer3 interrupt-driven software PWM, 0-255 intensity.
+// The USB callback runs in an ISR and only saves host commands.
+// No blocking delays; mode-change patterns override host rumble.
+
+volatile uint8_t hostLeftRumble = 0;
+volatile uint8_t hostRightRumble = 0;
+volatile uint8_t leftRumbleDuty = 0;
+uint8_t leftRumbleCycleDuty = 0;  // Timer3 ISR only.
+uint8_t appliedRightRumbleDuty = 0;
 
 enum RumblePattern : uint8_t
 {
@@ -942,61 +959,161 @@ enum RumblePattern : uint8_t
     RUMBLE_PATTERN_TO_XINPUT
 };
 
-RumblePattern rightRumblePattern = RUMBLE_PATTERN_NONE;
-uint32_t rightRumblePhaseStartedAt = 0;
+RumblePattern modeRumblePattern = RUMBLE_PATTERN_NONE;
+uint32_t modeRumblePhaseStartedAt = 0;
 
-void initializeRightRumble()
+// XInput invokes this from its USB receive ISR; never do motor control here.
+void onXInputReceive(uint8_t packetType)
 {
-    // Turn both motors OFF before configuring their GPIO directions.
+    if (packetType == (uint8_t)XInputReceiveType::Rumble)
+    {
+        hostLeftRumble = XInput.getRumbleLeft();
+        hostRightRumble = XInput.getRumbleRight();
+    }
+}
+
+// Timer3 Compare A starts each ~1 ms software PWM cycle for the left motor.
+ISR(TIMER3_COMPA_vect)
+{
+    const uint8_t duty = leftRumbleDuty;
+    leftRumbleCycleDuty = duty;
+    if (duty == 0)
+    {
+        PORTE &= (uint8_t)~_BV(PE6);
+    }
+    else
+    {
+        PORTE |= _BV(PE6);
+    }
+    OCR3B = (uint16_t)duty << 3;  // 0..255 => 0..2040 ticks.
+}
+
+// Timer3 Compare B ends partial-duty ON pulses. Full-duty stays ON.
+ISR(TIMER3_COMPB_vect)
+{
+    if (leftRumbleCycleDuty > 0 && leftRumbleCycleDuty < 255)
+    {
+        PORTE &= (uint8_t)~_BV(PE6);
+    }
+}
+
+// Apply both motor strengths. PB7 is OC1C while PWM is active.
+void setRumbleMotorDuty(uint8_t leftDuty, uint8_t rightDuty)
+{
+    leftRumbleDuty = leftDuty;  // 8-bit AVR store is atomic for Timer3.
+
+    if (rightDuty != appliedRightRumbleDuty)
+    {
+        appliedRightRumbleDuty = rightDuty;
+        if (rightDuty == 0)
+        {
+            // Disconnect OC1C so the GPIO output forces the right motor OFF.
+            TCCR1A &= (uint8_t)~(_BV(COM1C1) | _BV(COM1C0));
+            PORTB &= (uint8_t)~_BV(PB7);
+        }
+        else
+        {
+            // Existing 8-bit Timer1 Fast PWM: OCR1C = duty - 1.
+            OCR1C = (uint16_t)(rightDuty - 1U);
+            TCCR1A |= _BV(COM1C1);
+        }
+    }
+}
+
+void initializeModeRumble()
+{
+    // Drive the motor outputs LOW before making them outputs.
     PORTB &= (uint8_t)~_BV(PB7);
     DDRB |= _BV(PB7);
     PORTE &= (uint8_t)~_BV(PE6);
     DDRE |= _BV(PE6);
-    rightRumblePattern = RUMBLE_PATTERN_NONE;
+
+    hostLeftRumble = 0;
+    hostRightRumble = 0;
+    leftRumbleDuty = 0;
+    leftRumbleCycleDuty = 0;
+    appliedRightRumbleDuty = 0;
+    modeRumblePattern = RUMBLE_PATTERN_NONE;
+
+    // Timer1: 8-bit Fast PWM, prescaler 64, non-inverting OC1C on PB7.
+    // The OC1C output stays disconnected until rightDuty becomes nonzero.
+    TCCR1A = _BV(WGM10);
+    TCCR1B = _BV(WGM12) | _BV(CS11) | _BV(CS10);
+    OCR1C = 0;
+
+    // Timer3: CTC mode, prescaler 8, OCR3A top = 2047.
+    // Timer3 interrupts control the left motor without delaying UART/USB.
+    TCCR3A = 0;
+    TCCR3B = 0;
+    TCNT3 = 0;
+    OCR3A = LEFT_RUMBLE_PWM_TOP;
+    OCR3B = 0;
+    TIFR3 = _BV(OCF3A) | _BV(OCF3B);
+    TIMSK3 = _BV(OCIE3A) | _BV(OCIE3B);
+    TCCR3B = _BV(WGM32) | _BV(CS31);
 }
 
-void startRightRumblePattern(OperatingMode newMode)
+void startModeRumblePattern(OperatingMode newMode)
 {
-    rightRumblePattern = (newMode == MODE_XINPUT)
+    // Drop any game vibration command from the previous operating mode.
+    hostLeftRumble = 0;
+    hostRightRumble = 0;
+    modeRumblePattern = (newMode == MODE_XINPUT)
         ? RUMBLE_PATTERN_TO_XINPUT
         : RUMBLE_PATTERN_TO_QMK;
-    rightRumblePhaseStartedAt = millis();
-    updateRightRumble();
+    modeRumblePhaseStartedAt = millis();
+    updateModeRumble();
 }
 
-void updateRightRumble()
+void updateModeRumble()
 {
-    const uint32_t elapsed = (uint32_t)(millis() - rightRumblePhaseStartedAt);
-    bool motorOn = false;
-
-    if (rightRumblePattern == RUMBLE_PATTERN_TO_QMK)
+    // The entire mode-change pattern takes precedence, including its gap.
+    if (modeRumblePattern != RUMBLE_PATTERN_NONE)
     {
-        motorOn = elapsed < RUMBLE_QMK_ON_MS;
-        if (!motorOn)
+        const uint32_t elapsed = (uint32_t)(millis() - modeRumblePhaseStartedAt);
+        bool motorOn = false;
+
+        if (modeRumblePattern == RUMBLE_PATTERN_TO_QMK)
         {
-            rightRumblePattern = RUMBLE_PATTERN_NONE;
+            motorOn = elapsed < RUMBLE_QMK_ON_MS;
+            if (!motorOn)
+            {
+                modeRumblePattern = RUMBLE_PATTERN_NONE;
+            }
+        }
+        else // XInput: ON 50 ms, OFF 40 ms, ON 50 ms.
+        {
+            const uint32_t gapEnd = RUMBLE_XINPUT_ON1_MS + RUMBLE_XINPUT_GAP_MS;
+            const uint32_t lastPulseEnd = gapEnd + RUMBLE_XINPUT_ON2_MS;
+            motorOn = elapsed < RUMBLE_XINPUT_ON1_MS ||
+                      (elapsed >= gapEnd && elapsed < lastPulseEnd);
+            if (elapsed >= lastPulseEnd)
+            {
+                modeRumblePattern = RUMBLE_PATTERN_NONE;
+            }
+        }
+
+        if (modeRumblePattern != RUMBLE_PATTERN_NONE)
+        {
+            setRumbleMotorDuty(motorOn ? 255 : 0,
+                               motorOn ? RIGHT_RUMBLE_MAX_DUTY : 0);
+            return;
         }
     }
-    else if (rightRumblePattern == RUMBLE_PATTERN_TO_XINPUT)
-    {
-        const uint32_t gapEnd = RUMBLE_XINPUT_ON1_MS + RUMBLE_XINPUT_GAP_MS;
-        const uint32_t lastPulseEnd = gapEnd + RUMBLE_XINPUT_ON2_MS;
 
-        motorOn = elapsed < RUMBLE_XINPUT_ON1_MS ||
-                  (elapsed >= gapEnd && elapsed < lastPulseEnd);
-        if (elapsed >= lastPulseEnd)
-        {
-            rightRumblePattern = RUMBLE_PATTERN_NONE;
-        }
-    }
-
-    if (motorOn)
+    // Game rumble is accepted only while operating in XInput mode.
+    // 0..255 host values map to 0..255 on PE6, but only 0..10% on PB7.
+    if (operatingMode == MODE_XINPUT && XInput.connected())
     {
-        PORTB |= _BV(PB7);
+        const uint8_t left = hostLeftRumble;
+        const uint8_t right = hostRightRumble;
+        const uint8_t scaledRight =
+            (uint8_t)(((uint16_t)right * RIGHT_RUMBLE_MAX_DUTY + 127U) / 255U);
+        setRumbleMotorDuty(left, scaledRight);
     }
     else
     {
-        PORTB &= (uint8_t)~_BV(PB7);
+        setRumbleMotorDuty(0, 0);
     }
 }
 
@@ -1007,7 +1124,7 @@ void updateRightRumble()
 void setup()
 {
     // Ensure both motors are OFF at the earliest opportunity.
-    initializeRightRumble();
+    initializeModeRumble();
 
     // Physical UART to U2.
 
@@ -1029,6 +1146,7 @@ void setup()
     // Build one complete report before sending.
 
     XInput.setAutoSend(false);
+    XInput.setReceiveCallback(onXInputReceive);
     XInput.begin();
 
     // Safe startup: neutral XInput state.
@@ -1047,7 +1165,7 @@ void setup()
 void loop()
 {
     updateLeds();
-    updateRightRumble();
+    updateModeRumble();
     scanButtons();
     scanAnalog();
 
