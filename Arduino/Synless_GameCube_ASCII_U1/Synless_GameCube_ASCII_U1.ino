@@ -32,14 +32,26 @@ constexpr uint16_t BUTTON_DEBOUNCE_MS = 5;
 constexpr uint16_t ANALOG_SAMPLE_MS = 10;
 // Keep U2's 250 ms mouse-data timeout alive while the left stick is held.
 constexpr uint16_t LEFT_JOYSTICK_REFRESH_MS = 100;
-constexpr int16_t JOYSTICK_DEADZONE = 50;
+constexpr int16_t JOYSTICK_DEADZONE = 50; // Existing per-axis deadzone for QMK/UART.
+// Circular inner deadzones in calibrated XInput units (0 = disabled).
+constexpr uint16_t XINPUT_LEFT_RADIAL_DEADZONE = 50;
+constexpr uint16_t XINPUT_RIGHT_RADIAL_DEADZONE = 50;
+constexpr uint16_t XINPUT_RADIAL_OUTER_RADIUS = 511;
+static_assert(XINPUT_LEFT_RADIAL_DEADZONE < XINPUT_RADIAL_OUTER_RADIUS,
+              "Left radial deadzone must be smaller than the outer radius");
+static_assert(XINPUT_RIGHT_RADIAL_DEADZONE < XINPUT_RADIAL_OUTER_RADIUS,
+              "Right radial deadzone must be smaller than the outer radius");
 constexpr int16_t JOYSTICK_REPORT_STEP = 4;
 constexpr uint16_t TRIGGER_DEADZONE = 12;
 constexpr uint16_t TRIGGER_REPORT_STEP = 4;
 constexpr uint16_t XINPUT_REPORT_MS = 10;
+// Main-stick gain in XInput only, after the radial deadzone.
+constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 125;
+// U2 refreshes the Fn state every 100 ms, including releases.
+constexpr uint16_t FN_STATE_TIMEOUT_MS = 350;
 
 // One-shot mode-change haptics.
-constexpr uint8_t RIGHT_RUMBLE_POWER_PERCENT = 10; // Tested balance: right at 10%, left at 100%.
+constexpr uint8_t RIGHT_RUMBLE_POWER_PERCENT = 7; // Tested balance: right at 10%, left at 100%.
 // Timer3: 16 MHz / 8 / (2047 + 1) = ~977 Hz software PWM on PE6.
 constexpr uint16_t LEFT_RUMBLE_PWM_TOP = 2047;
 // PB7/OC1C also runs at ~977 Hz (Timer1 Fast PWM, 8-bit, prescaler 64).
@@ -53,26 +65,27 @@ constexpr uint16_t RUMBLE_QMK_ON_MS = 75;
 
 constexpr int32_t ADC_MAX = 1023;
 
-// Fixed, measured calibration for both joysticks (millivolts).
+// Fixed, measured calibration for both joysticks (millivolts),
+// remeasured after disabling JTAG and the digital input buffers.
 // The AVR ADC uses AVCC as its reference (analogReference(DEFAULT)).
-// ADC thresholds assume the same 4.86 V supply/reference as the measurements.
+// ADC thresholds retain the previous 4.86 V AVCC reference; verify on hardware.
 // Neither joystick learns its center at startup.
 constexpr uint16_t JOYSTICK_CALIBRATION_AVCC_MV = 4860;
 
 // Main joystick (LEFT_X/LEFT_Y in the UART/XInput protocol).
-constexpr uint16_t MAIN_X_MIN_MV    = 600;
-constexpr uint16_t MAIN_X_CENTER_MV = 2760;
-constexpr uint16_t MAIN_X_MAX_MV    = 4270;
-constexpr uint16_t MAIN_Y_MIN_MV    = 1080;
-constexpr uint16_t MAIN_Y_CENTER_MV = 2900;
-constexpr uint16_t MAIN_Y_MAX_MV    = 4600;
+constexpr uint16_t MAIN_X_MIN_MV    = 300;
+constexpr uint16_t MAIN_X_CENTER_MV = 2280;
+constexpr uint16_t MAIN_X_MAX_MV    = 4210;
+constexpr uint16_t MAIN_Y_MIN_MV    = 630;
+constexpr uint16_t MAIN_Y_CENTER_MV = 2520;
+constexpr uint16_t MAIN_Y_MAX_MV    = 4560;
 
-// C-stick (RIGHT_X/RIGHT_Y); previously measured values unchanged.
-constexpr uint16_t CSTICK_X_MIN_MV    = 1300;
-constexpr uint16_t CSTICK_X_CENTER_MV = 3000;
-constexpr uint16_t CSTICK_X_MAX_MV    = 4350;
-constexpr uint16_t CSTICK_Y_MIN_MV    = 800;
-constexpr uint16_t CSTICK_Y_CENTER_MV = 2350;
+// C-stick (RIGHT_X/RIGHT_Y in the UART/XInput protocol).
+constexpr uint16_t CSTICK_X_MIN_MV    = 1000;
+constexpr uint16_t CSTICK_X_CENTER_MV = 2600;
+constexpr uint16_t CSTICK_X_MAX_MV    = 4200;
+constexpr uint16_t CSTICK_Y_MIN_MV    = 700;
+constexpr uint16_t CSTICK_Y_CENTER_MV = 2320;
 constexpr uint16_t CSTICK_Y_MAX_MV    = 4100;
 
 constexpr uint16_t joystickVoltageToAdc(uint16_t voltageMv)
@@ -109,6 +122,15 @@ enum OperatingMode : uint8_t
 
 OperatingMode operatingMode = MODE_QMK;
 uint32_t lastXInputReport = 0;
+
+// Fn is scanned by U2, not by this microcontroller.
+bool fnHeld = false;
+uint32_t lastFnStateAt = 0;
+// Latch the mapping on each press until the physical button is released.
+bool startWasPressed = false;
+bool startShifted = false;
+bool zWasPressed = false;
+bool zShifted = false;
 
 // Explicit declaration prevents the Arduino IDE from auto-generating
 // this prototype before the OperatingMode enum is defined.
@@ -153,6 +175,9 @@ const char* const analogNames[ANALOG_COUNT] =
 
 uint16_t analogRaw[ANALOG_COUNT] = {};
 
+// Pre-deadzone calibrated stick values for XInput (both axes must be intact).
+int16_t joystickCalibrated[JOYSTICK_COUNT] = {};
+// Preserve the existing per-axis filtered values for the UART/QMK path.
 int16_t analogOutput[ANALOG_COUNT] = {};
 
 int16_t lastReportedAnalog[ANALOG_COUNT] = {};
@@ -242,12 +267,76 @@ void sendButton(uint8_t index, bool pressed)
 
 void setNeutralXInputState()
 {
+    startWasPressed = startShifted = false;
+    zWasPressed = zShifted = false;
     XInput.releaseAll();
     XInput.setDpad(false, false, false, false);
     XInput.setJoystick(JOY_LEFT, 0, 0);
     XInput.setJoystick(JOY_RIGHT, 0, 0);
     XInput.setTrigger(TRIGGER_LEFT, 0);
     XInput.setTrigger(TRIGGER_RIGHT, 0);
+}
+
+// Integer square root: avoids floating-point math on the ATmega32U4.
+uint16_t stickIntegerSqrt(uint32_t value)
+{
+    uint32_t root = 0;
+    uint32_t bit = 1UL << 18; // Maximum squared radius is 2 * 512^2.
+    while (bit > value) bit >>= 2;
+    while (bit != 0)
+    {
+        if (value >= root + bit)
+        {
+            value -= root + bit;
+            root = (root >> 1) + bit;
+        }
+        else
+        {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint16_t)root;
+}
+
+// Scaled radial deadzone: zero inside the circular inner boundary, then
+// smoothly remap the radius from [deadzone, 511] to [0, 511].
+// Leave vectors at or beyond radius 511 unchanged, preserving diagonal
+// reach, the full per-axis extrema, and the existing clipped-square gain.
+void applyXInputRadialDeadzone(int16_t &x, int16_t &y, uint16_t deadzone)
+{
+    if (deadzone == 0) return;
+
+    const uint32_t radiusSquared = (int32_t)x * x + (int32_t)y * y;
+    if (radiusSquared <= (uint32_t)deadzone * deadzone)
+    {
+        x = y = 0;
+        return;
+    }
+
+    const uint16_t outer = XINPUT_RADIAL_OUTER_RADIUS;
+    if (radiusSquared >= (uint32_t)outer * outer) return;
+
+    const uint16_t radius = stickIntegerSqrt(radiusSquared);
+    if (radius <= deadzone)
+    {
+        x = y = 0;
+        return;
+    }
+
+    const int32_t numerator = (int32_t)(radius - deadzone) * outer;
+    const int32_t denominator = (int32_t)radius * (outer - deadzone);
+    x = (int16_t)((int32_t)x * numerator / denominator);
+    y = (int16_t)((int32_t)y * numerator / denominator);
+}
+
+// Amplify the signed center-relative displacement, then clamp each axis.
+int16_t applyXInputLeftStickGain(int16_t value)
+{
+    const int32_t scaled = (int32_t)value * XINPUT_LEFT_STICK_GAIN_PERCENT / 100;
+    if (scaled < -512) return -512;
+    if (scaled > 511) return 511;
+    return (int16_t)scaled;
 }
 
 void updateXInputState()
@@ -259,20 +348,29 @@ void updateXInputState()
 
     XInput.setDpad(buttons[GC_DPAD_UP].stable,buttons[GC_DPAD_DOWN].stable,buttons[GC_DPAD_LEFT].stable,buttons[GC_DPAD_RIGHT].stable);
 
-    XInput.setButton(BUTTON_START, buttons[GC_START].stable);
+    const bool fnActive = fnHeld &&
+        (uint32_t)(millis() - lastFnStateAt) < FN_STATE_TIMEOUT_MS;
+    const bool startPressed = buttons[GC_START].stable;
+    const bool zPressed = buttons[GC_Z].stable;
+
+    if (startPressed && !startWasPressed) startShifted = fnActive;
+    if (zPressed && !zWasPressed) zShifted = fnActive;
+    startWasPressed = startPressed;
+    zWasPressed = zPressed;
+
+    // Fn + Start = Xbox Back (Select). Never report both at once.
+    XInput.setButton(BUTTON_START, startPressed && !startShifted);
+    XInput.setButton(BUTTON_BACK, startPressed && startShifted);
     XInput.setButton(BUTTON_A, buttons[GC_A].stable);
     XInput.setButton(BUTTON_B, buttons[GC_B].stable);
     XInput.setButton(BUTTON_X, buttons[GC_X].stable);
     XInput.setButton(BUTTON_Y, buttons[GC_Y].stable);
 
-    // GameCube Z maps to Xbox RB.
+    // GameCube Z = Xbox RB; Fn + Z = Xbox LB.
+    XInput.setButton(BUTTON_RB, zPressed && !zShifted);
+    XInput.setButton(BUTTON_LB, zPressed && zShifted);
 
-    XInput.setButton(BUTTON_RB, buttons[GC_Z].stable);
-
-    // GameCube L and R map to Xbox LB and RB respectively,
-    // except that Z already occupies RB.
-    // Use Xbox left-stick click for GameCube L and
-    // right-stick click for GameCube R to retain distinct inputs.
+    // Preserve the existing digital L/R trigger-click mappings to L3/R3.
 
     XInput.setButton(BUTTON_L3, buttons[GC_L].stable);
     XInput.setButton(BUTTON_R3, buttons[GC_R].stable);
@@ -280,8 +378,18 @@ void updateXInputState()
     // XInput joystick range is calibrated relative to center:
     // approximately -512 to +511.
 
-    XInput.setJoystick(JOY_LEFT,analogOutput[LEFT_X],analogOutput[LEFT_Y]);
-    XInput.setJoystick(JOY_RIGHT,analogOutput[RIGHT_X],analogOutput[RIGHT_Y]);
+    int16_t lx = joystickCalibrated[LEFT_X];
+    int16_t ly = joystickCalibrated[LEFT_Y];
+    int16_t rx = joystickCalibrated[RIGHT_X];
+    int16_t ry = joystickCalibrated[RIGHT_Y];
+
+    applyXInputRadialDeadzone(lx, ly, XINPUT_LEFT_RADIAL_DEADZONE);
+    applyXInputRadialDeadzone(rx, ry, XINPUT_RIGHT_RADIAL_DEADZONE);
+
+    XInput.setJoystick(JOY_LEFT,
+                       applyXInputLeftStickGain(lx),
+                       applyXInputLeftStickGain(ly));
+    XInput.setJoystick(JOY_RIGHT, rx, ry);
     XInput.setTrigger(TRIGGER_LEFT,analogOutput[TRIGGER_L]);
     XInput.setTrigger(TRIGGER_RIGHT,analogOutput[TRIGGER_R]);
 }
@@ -433,6 +541,11 @@ void processUartCommand(const char* command)
     {
         sendFullState();
     }
+    else if (strcmp(command, "FN,0") == 0 || strcmp(command, "FN,1") == 0)
+    {
+        fnHeld = command[3] == '1';
+        lastFnStateAt = millis();
+    }
     else if (strcmp(command, "MODE,QMK") == 0)
     {
         setOperatingMode(MODE_QMK);
@@ -544,6 +657,24 @@ void configureButtons()
 // ANALOG INPUT CONFIGURATION
 // ============================================================
 
+// PF4-PF7 are also the ATmega32U4 JTAG pins. JTAG can override
+// the GPIO direction and drive PF6 (main-stick Y) as TDO.
+// JTD must be written twice within four CPU cycles. Two consecutive
+// OUT instructions meet that requirement independently of optimization.
+static void disableJtag()
+{
+    const uint8_t savedSreg = SREG;
+    cli();
+    const uint8_t value = MCUCR | _BV(JTD);
+    __asm__ __volatile__(
+        "out %0, %1\n\t"
+        "out %0, %1\n\t"
+        :
+        : "I" (_SFR_IO_ADDR(MCUCR)), "r" (value)
+        : "memory");
+    SREG = savedSreg;
+}
+
 void configureAnalog()
 {
     const uint8_t maskF =
@@ -556,6 +687,11 @@ void configureAnalog()
 
     DDRF &= ~maskF;
     PORTF &= ~maskF;
+
+    // Disable the digital input buffers on the six analog-only pins.
+    // The ADC itself remains enabled and analogRead() is unchanged.
+    DIDR0 |= _BV(ADC0D) | _BV(ADC1D) | _BV(ADC4D) |
+             _BV(ADC5D) | _BV(ADC6D) | _BV(ADC7D);
 
     analogReference(DEFAULT);
 }
@@ -660,7 +796,7 @@ int16_t calculateCalibratedStick(uint16_t raw, uint16_t minimum,
         value = (int16_t)((uint32_t)(raw - center) * 511 / (maximum - center));
     }
 
-    if (abs((int)value) <= JOYSTICK_DEADZONE) return 0;
+    // Do not apply an axis deadzone here: XInput needs both calibrated axes.
     return value;
 }
 
@@ -754,13 +890,18 @@ void scanAnalog()
 
     for (uint8_t i = 0; i < ANALOG_COUNT; i++)
     {
+        // Discard the first conversion after switching ADC channels.
+        (void)analogRead(analogPins[i]);
         const uint16_t raw = analogRead(analogPins[i]);
         analogRaw[i] = raw;
         int16_t value = 0;
 
         if (i < JOYSTICK_COUNT)
         {
-            value = calculateJoystick(i, raw);
+            const int16_t calibrated = calculateJoystick(i, raw);
+            joystickCalibrated[i] = calibrated;
+            // Keep existing keyboard/mouse and scrolling behavior on U2.
+            value = (abs((int)calibrated) <= JOYSTICK_DEADZONE) ? 0 : calibrated;
         }
         else
         {
@@ -796,6 +937,8 @@ void initializeState()
 
     for (uint8_t i = 0; i < ANALOG_COUNT; i++)
     {
+        // Use the same ADC settling procedure for startup calibration.
+        (void)analogRead(analogPins[i]);
         analogRaw[i] = analogRead(analogPins[i]);
     }
 
@@ -806,6 +949,7 @@ void initializeState()
                            : (i == LEFT_Y) ? MAIN_Y_CENTER_ADC
                            : (i == RIGHT_X) ? CSTICK_X_CENTER_ADC
                            : CSTICK_Y_CENTER_ADC;
+        joystickCalibrated[i] = 0;
         analogOutput[i] = 0;
         lastReportedAnalog[i] = 0;
     }
@@ -1126,6 +1270,9 @@ void setup()
     // Ensure both motors are OFF at the earliest opportunity.
     initializeModeRumble();
 
+    // Disable JTAG before configuring or reading any analog input.
+    disableJtag();
+
     // Physical UART to U2.
 
     Serial1.begin(UART_BAUD);
@@ -1169,7 +1316,7 @@ void loop()
     scanButtons();
     scanAnalog();
 
-    // Receive GET,STATE and MODE commands from U2.
+    // Receive GET,STATE, MODE and FN commands from U2.
 
     receiveUartCommands();
 
