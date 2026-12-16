@@ -5,6 +5,7 @@
 
 void controller_uart_init(void);
 void controller_uart_task(void);
+void controller_uart_set_fn(bool pressed);
 void controller_uart_request_state(void);
 
 bool controller_uart_key_pressed(uint16_t keycode);

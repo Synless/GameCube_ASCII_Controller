@@ -1,5 +1,7 @@
 #include QMK_KEYBOARD_H
 #include "controller_uart.h"
+#include <avr/io.h>
+#include <avr/interrupt.h>
 
 enum layers
 {
@@ -88,6 +90,34 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] =
     )
 };
 
+// All six Port F analog nets are shared with U1. U2 must never
+// drive them, including through the JTAG alternate pin functions.
+void keyboard_pre_init_user(void)
+{
+    const uint8_t saved_sreg = SREG;
+    cli();
+
+    const uint8_t value = MCUCR | _BV(JTD);
+    __asm__ __volatile__(
+        "out %0, %1\n\t"
+        "out %0, %1\n\t"
+        :
+        : "I" (_SFR_IO_ADDR(MCUCR)), "r" (value)
+        : "memory");
+
+    const uint8_t analog_mask =
+        _BV(PF0) | _BV(PF1) | _BV(PF4) |
+        _BV(PF5) | _BV(PF6) | _BV(PF7);
+    DDRF &= (uint8_t)~analog_mask;
+    PORTF &= (uint8_t)~analog_mask;
+
+    // These shared nets carry analog voltages, never digital inputs.
+    DIDR0 |= _BV(ADC0D) | _BV(ADC1D) | _BV(ADC4D) |
+             _BV(ADC5D) | _BV(ADC6D) | _BV(ADC7D);
+
+    SREG = saved_sreg;
+}
+
 void keyboard_post_init_user(void)
 {
     controller_uart_init();
@@ -95,6 +125,7 @@ void keyboard_post_init_user(void)
 
 void housekeeping_task_user(void)
 {
+    controller_uart_set_fn(layer_state_is(_FN));
     controller_uart_task();
 }
 
@@ -119,6 +150,8 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record)
             if (layer_state_is(_FN))
             {
                 caps_mode_toggle_active = true;
+                // Send Fn state before switching to XInput.
+                controller_uart_set_fn(true);
                 controller_uart_toggle_mode();
                 return false;
             }

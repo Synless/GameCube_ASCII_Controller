@@ -15,6 +15,7 @@
 #define CONTROLLER_SNAPSHOT_TIMEOUT_MS 250
 #define CONTROLLER_SNAPSHOT_RETRY_MS 1000
 #define CONTROLLER_MODE_SYNC_INTERVAL_MS 1000
+#define CONTROLLER_FN_SYNC_INTERVAL_MS 100
 
 // Left joystick mouse (QMK mode only).
 #define CONTROLLER_MOUSE_INTERVAL_MS 10
@@ -38,6 +39,9 @@ typedef enum {
 static controller_mode_t controller_mode = CONTROLLER_MODE_QMK;
 static bool controller_mode_sync_pending = true;
 static uint32_t controller_mode_last_sync_at = 0;
+static bool controller_fn_last_state = false;
+static bool controller_fn_sync_pending = true;
+static uint32_t controller_fn_last_sync_at = 0;
 static int16_t mouse_lx = 0;
 static int16_t mouse_ly = 0;
 static uint32_t mouse_last_sample_at = 0;
@@ -434,6 +438,9 @@ void controller_uart_init(void) {
     controller_mode = CONTROLLER_MODE_QMK;
     controller_mode_sync_pending = true;
     controller_mode_last_sync_at = 0;
+    controller_fn_last_state = false;
+    controller_fn_sync_pending = true;
+    controller_fn_last_sync_at = 0;
     mouse_lx = mouse_ly = 0;
     mouse_last_sample_at = 0;
     mouse_last_report_at = 0;
@@ -460,6 +467,22 @@ void controller_uart_init(void) {
     snapshot_analog_received_mask = 0;
 
     uart_init(CONTROLLER_BAUD);
+}
+
+void controller_uart_set_fn(bool pressed) {
+    // Send changes immediately and refresh both states to recover a lost line
+    // or a reset of U1. This also works while the controller is in QMK mode.
+    if (!controller_fn_sync_pending && pressed == controller_fn_last_state &&
+        timer_elapsed32(controller_fn_last_sync_at) < CONTROLLER_FN_SYNC_INTERVAL_MS) {
+        return;
+    }
+    const char *command = pressed ? "FN,1\r\n" : "FN,0\r\n";
+    for (const char *p = command; *p != '\0'; p++) {
+        uart_write((uint8_t)*p);
+    }
+    controller_fn_last_state = pressed;
+    controller_fn_last_sync_at = timer_read32();
+    controller_fn_sync_pending = false;
 }
 
 void controller_uart_task(void) {
