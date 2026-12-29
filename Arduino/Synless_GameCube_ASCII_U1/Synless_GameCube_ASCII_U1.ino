@@ -46,7 +46,7 @@ constexpr uint16_t TRIGGER_DEADZONE = 12;
 constexpr uint16_t TRIGGER_REPORT_STEP = 4;
 constexpr uint16_t XINPUT_REPORT_MS = 10;
 // Main-stick gain in XInput only, after the radial deadzone.
-constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 100;
+constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 105;
 
 // Measured full-deflection radii (after the left radial deadzone) for the
 // TMR main stick, from the 2026-12-29 calibrated circularity recording.
@@ -60,6 +60,16 @@ constexpr uint16_t XINPUT_LEFT_TMR_GATE_RADIUS[16] =
     485, 554, 552, 479,
     488, 447, 446, 404,
     485, 477, 519, 499
+};
+// Independent C-stick gate profile, fitted to the 2026-12-29 recording.
+// Same angle convention as the main stick; measured after the right
+// XInput radial deadzone. Preserve its existing ADC calibration and QMK mode.
+constexpr uint16_t XINPUT_RIGHT_CSTICK_GATE_RADIUS[16] =
+{
+    480, 481, 537, 523,
+    506, 522, 554, 524,
+    496, 458, 463, 410,
+    450, 420, 468, 449
 };
 // U2 refreshes the Fn state every 100 ms, including releases.
 constexpr uint16_t FN_STATE_TIMEOUT_MS = 350;
@@ -346,7 +356,7 @@ void applyXInputRadialDeadzone(int16_t &x, int16_t &y, uint16_t deadzone)
 // Interpolate the measured 16-direction radius without atan2 or floating point.
 // Within each quadrant, the L1 quotient at 0, 22.5, 45, 67.5 and 90 degrees
 // is approximately 0, 300, 512, 724 and 1024, respectively.
-uint16_t getLeftTmrGateRadius(int16_t x, int16_t y)
+uint16_t getStickGateRadius(int16_t x, int16_t y, const uint16_t *gateRadius)
 {
     const uint16_t ax = x < 0 ? (uint16_t)(-(int32_t)x) : (uint16_t)x;
     const uint16_t ay = y < 0 ? (uint16_t)(-(int32_t)y) : (uint16_t)y;
@@ -383,20 +393,20 @@ uint16_t getLeftTmrGateRadius(int16_t x, int16_t y)
     const uint16_t offset = q - start;
 
     // Weighted interpolation stays positive and is continuous across wraparound.
-    return (uint16_t)(((uint32_t)XINPUT_LEFT_TMR_GATE_RADIUS[i] * (span - offset) +
-                       (uint32_t)XINPUT_LEFT_TMR_GATE_RADIUS[j] * offset +
+    return (uint16_t)(((uint32_t)gateRadius[i] * (span - offset) +
+                       (uint32_t)gateRadius[j] * offset +
                        span / 2U) / span);
 }
 
-// Rescale the left-stick radius against the measured gate boundary.
+// Rescale a stick radius against its own measured gate boundary.
 // The same directional radial scale is used at every deflection, not just
 // full travel. Clamp unexpected overtravel to the ideal circular boundary.
 // The asymmetric signed output endpoints preserve full XInput cardinal reach.
-void applyLeftTmrCircularity(int16_t &x, int16_t &y)
+void applyStickCircularity(int16_t &x, int16_t &y, const uint16_t *gateRadius)
 {
     if (x == 0 && y == 0) return;
 
-    const uint16_t boundary = getLeftTmrGateRadius(x, y);
+    const uint16_t boundary = getStickGateRadius(x, y, gateRadius);
     const uint32_t radiusSquared = (int32_t)x * x + (int32_t)y * y;
     uint16_t radius = stickIntegerSqrt(radiusSquared);
     // Round the radius upward for safe clamping even between integer radii.
@@ -407,6 +417,17 @@ void applyLeftTmrCircularity(int16_t &x, int16_t &y)
     const int16_t targetY = y < 0 ? 512 : XINPUT_RADIAL_OUTER_RADIUS;
     x = (int16_t)((int32_t)x * targetX / denominator);
     y = (int16_t)((int32_t)y * targetY / denominator);
+}
+
+// Separate profiles ensure that C-stick tuning cannot change main-stick output.
+void applyLeftTmrCircularity(int16_t &x, int16_t &y)
+{
+    applyStickCircularity(x, y, XINPUT_LEFT_TMR_GATE_RADIUS);
+}
+
+void applyRightCstickCircularity(int16_t &x, int16_t &y)
+{
+    applyStickCircularity(x, y, XINPUT_RIGHT_CSTICK_GATE_RADIUS);
 }
 
 // Amplify the signed center-relative displacement, then clamp each axis.
@@ -465,6 +486,7 @@ void updateXInputState()
     applyXInputRadialDeadzone(lx, ly, XINPUT_LEFT_RADIAL_DEADZONE);
     applyLeftTmrCircularity(lx, ly);
     applyXInputRadialDeadzone(rx, ry, XINPUT_RIGHT_RADIAL_DEADZONE);
+    applyRightCstickCircularity(rx, ry);
 
     XInput.setJoystick(JOY_LEFT,
                        applyXInputLeftStickGain(lx),
