@@ -34,7 +34,7 @@ constexpr uint16_t ANALOG_SAMPLE_MS = 10;
 constexpr uint16_t LEFT_JOYSTICK_REFRESH_MS = 100;
 constexpr int16_t JOYSTICK_DEADZONE = 50; // Existing per-axis deadzone for QMK/UART.
 // Circular inner deadzones in calibrated XInput units (0 = disabled).
-constexpr uint16_t XINPUT_LEFT_RADIAL_DEADZONE = 12; // Left TMR stick, approximately 2%.
+constexpr uint16_t XINPUT_LEFT_RADIAL_DEADZONE = 10; // Left TMR stick, approximately 2%.
 constexpr uint16_t XINPUT_RIGHT_RADIAL_DEADZONE = 50;
 constexpr uint16_t XINPUT_RADIAL_OUTER_RADIUS = 511;
 static_assert(XINPUT_LEFT_RADIAL_DEADZONE < XINPUT_RADIAL_OUTER_RADIUS,
@@ -46,7 +46,21 @@ constexpr uint16_t TRIGGER_DEADZONE = 12;
 constexpr uint16_t TRIGGER_REPORT_STEP = 4;
 constexpr uint16_t XINPUT_REPORT_MS = 10;
 // Main-stick gain in XInput only, after the radial deadzone.
-constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 115;
+constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 100;
+
+// Measured full-deflection radii (after the left radial deadzone) for the
+// TMR main stick, from the 2026-12-29 calibrated circularity recording.
+// 0 degrees = right, 90 = up (positive firmware Y), 180 = left, 270 = down.
+// Knots every 22.5 degrees; 511 units is the ideal circular radius.
+// The measured profile is intentionally asymmetric. Keep the left gain
+// at 100% to preserve the circular output. Applies only to left XInput.
+constexpr uint16_t XINPUT_LEFT_TMR_GATE_RADIUS[16] =
+{
+    497, 522, 607, 553,
+    485, 554, 552, 479,
+    488, 447, 446, 404,
+    485, 477, 519, 499
+};
 // U2 refreshes the Fn state every 100 ms, including releases.
 constexpr uint16_t FN_STATE_TIMEOUT_MS = 350;
 
@@ -329,6 +343,72 @@ void applyXInputRadialDeadzone(int16_t &x, int16_t &y, uint16_t deadzone)
     y = (int16_t)((int32_t)y * numerator / denominator);
 }
 
+// Interpolate the measured 16-direction radius without atan2 or floating point.
+// Within each quadrant, the L1 quotient at 0, 22.5, 45, 67.5 and 90 degrees
+// is approximately 0, 300, 512, 724 and 1024, respectively.
+uint16_t getLeftTmrGateRadius(int16_t x, int16_t y)
+{
+    const uint16_t ax = x < 0 ? (uint16_t)(-(int32_t)x) : (uint16_t)x;
+    const uint16_t ay = y < 0 ? (uint16_t)(-(int32_t)y) : (uint16_t)y;
+    const uint16_t sum = ax + ay;
+    if (sum == 0) return XINPUT_RADIAL_OUTER_RADIUS;
+
+    const uint8_t quadrant = (y >= 0) ? ((x >= 0) ? 0U : 1U)
+                                      : ((x < 0) ? 2U : 3U);
+    const uint16_t component = (quadrant & 1U) ? ax : ay;
+    const uint16_t q = (uint16_t)(((uint32_t)component * 1024U + sum / 2U) / sum);
+
+    uint8_t sector;
+    uint16_t start, end;
+    if (q < 300U)
+    {
+        sector = 0; start = 0; end = 300;
+    }
+    else if (q < 512U)
+    {
+        sector = 1; start = 300; end = 512;
+    }
+    else if (q < 724U)
+    {
+        sector = 2; start = 512; end = 724;
+    }
+    else
+    {
+        sector = 3; start = 724; end = 1024;
+    }
+
+    const uint8_t i = (uint8_t)(quadrant * 4U + sector);
+    const uint8_t j = (i + 1U) & 15U;
+    const uint16_t span = end - start;
+    const uint16_t offset = q - start;
+
+    // Weighted interpolation stays positive and is continuous across wraparound.
+    return (uint16_t)(((uint32_t)XINPUT_LEFT_TMR_GATE_RADIUS[i] * (span - offset) +
+                       (uint32_t)XINPUT_LEFT_TMR_GATE_RADIUS[j] * offset +
+                       span / 2U) / span);
+}
+
+// Rescale the left-stick radius against the measured gate boundary.
+// The same directional radial scale is used at every deflection, not just
+// full travel. Clamp unexpected overtravel to the ideal circular boundary.
+// The asymmetric signed output endpoints preserve full XInput cardinal reach.
+void applyLeftTmrCircularity(int16_t &x, int16_t &y)
+{
+    if (x == 0 && y == 0) return;
+
+    const uint16_t boundary = getLeftTmrGateRadius(x, y);
+    const uint32_t radiusSquared = (int32_t)x * x + (int32_t)y * y;
+    uint16_t radius = stickIntegerSqrt(radiusSquared);
+    // Round the radius upward for safe clamping even between integer radii.
+    if ((uint32_t)radius * radius < radiusSquared) ++radius;
+
+    const uint16_t denominator = radius > boundary ? radius : boundary;
+    const int16_t targetX = x < 0 ? 512 : XINPUT_RADIAL_OUTER_RADIUS;
+    const int16_t targetY = y < 0 ? 512 : XINPUT_RADIAL_OUTER_RADIUS;
+    x = (int16_t)((int32_t)x * targetX / denominator);
+    y = (int16_t)((int32_t)y * targetY / denominator);
+}
+
 // Amplify the signed center-relative displacement, then clamp each axis.
 int16_t applyXInputLeftStickGain(int16_t value)
 {
@@ -383,6 +463,7 @@ void updateXInputState()
     int16_t ry = joystickCalibrated[RIGHT_Y];
 
     applyXInputRadialDeadzone(lx, ly, XINPUT_LEFT_RADIAL_DEADZONE);
+    applyLeftTmrCircularity(lx, ly);
     applyXInputRadialDeadzone(rx, ry, XINPUT_RIGHT_RADIAL_DEADZONE);
 
     XInput.setJoystick(JOY_LEFT,
