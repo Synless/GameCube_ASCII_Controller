@@ -34,7 +34,7 @@ constexpr uint16_t ANALOG_SAMPLE_MS = 10;
 constexpr uint16_t LEFT_JOYSTICK_REFRESH_MS = 100;
 constexpr int16_t JOYSTICK_DEADZONE = 50; // Existing per-axis deadzone for QMK/UART.
 // Circular inner deadzones in calibrated XInput units (0 = disabled).
-constexpr uint16_t XINPUT_LEFT_RADIAL_DEADZONE = 50;
+constexpr uint16_t XINPUT_LEFT_RADIAL_DEADZONE = 12; // Left TMR stick, approximately 2%.
 constexpr uint16_t XINPUT_RIGHT_RADIAL_DEADZONE = 50;
 constexpr uint16_t XINPUT_RADIAL_OUTER_RADIUS = 511;
 static_assert(XINPUT_LEFT_RADIAL_DEADZONE < XINPUT_RADIAL_OUTER_RADIUS,
@@ -46,7 +46,7 @@ constexpr uint16_t TRIGGER_DEADZONE = 12;
 constexpr uint16_t TRIGGER_REPORT_STEP = 4;
 constexpr uint16_t XINPUT_REPORT_MS = 10;
 // Main-stick gain in XInput only, after the radial deadzone.
-constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 125;
+constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 115;
 // U2 refreshes the Fn state every 100 ms, including releases.
 constexpr uint16_t FN_STATE_TIMEOUT_MS = 350;
 
@@ -65,20 +65,11 @@ constexpr uint16_t RUMBLE_QMK_ON_MS = 75;
 
 constexpr int32_t ADC_MAX = 1023;
 
-// Fixed, measured calibration for both joysticks (millivolts),
-// remeasured after disabling JTAG and the digital input buffers.
+// Fixed joystick calibration; neither stick learns its center at startup.
 // The AVR ADC uses AVCC as its reference (analogReference(DEFAULT)).
-// ADC thresholds retain the previous 4.86 V AVCC reference; verify on hardware.
-// Neither joystick learns its center at startup.
+// The original C-stick calibration uses the measured 4.86 V AVCC reference.
+// The left TMR stick is calibrated directly in ADC counts.
 constexpr uint16_t JOYSTICK_CALIBRATION_AVCC_MV = 4860;
-
-// Main joystick (LEFT_X/LEFT_Y in the UART/XInput protocol).
-constexpr uint16_t MAIN_X_MIN_MV    = 300;
-constexpr uint16_t MAIN_X_CENTER_MV = 2280;
-constexpr uint16_t MAIN_X_MAX_MV    = 4210;
-constexpr uint16_t MAIN_Y_MIN_MV    = 630;
-constexpr uint16_t MAIN_Y_CENTER_MV = 2520;
-constexpr uint16_t MAIN_Y_MAX_MV    = 4560;
 
 // C-stick (RIGHT_X/RIGHT_Y in the UART/XInput protocol).
 constexpr uint16_t CSTICK_X_MIN_MV    = 1000;
@@ -94,12 +85,20 @@ constexpr uint16_t joystickVoltageToAdc(uint16_t voltageMv)
            JOYSTICK_CALIBRATION_AVCC_MV;
 }
 
-constexpr uint16_t MAIN_X_MIN_ADC    = joystickVoltageToAdc(MAIN_X_MIN_MV);
-constexpr uint16_t MAIN_X_CENTER_ADC = joystickVoltageToAdc(MAIN_X_CENTER_MV);
-constexpr uint16_t MAIN_X_MAX_ADC    = joystickVoltageToAdc(MAIN_X_MAX_MV);
-constexpr uint16_t MAIN_Y_MIN_ADC    = joystickVoltageToAdc(MAIN_Y_MIN_MV);
-constexpr uint16_t MAIN_Y_CENTER_ADC = joystickVoltageToAdc(MAIN_Y_CENTER_MV);
-constexpr uint16_t MAIN_Y_MAX_ADC    = joystickVoltageToAdc(MAIN_Y_MAX_MV);
+// Left main TMR joystick (LEFT_X/LEFT_Y): measured ADC calibration.
+// Center and endpoints measured in XInput mode on 2026-12-29.
+constexpr uint16_t MAIN_X_MIN_ADC    = 27;
+constexpr uint16_t MAIN_X_CENTER_ADC = 451;
+constexpr uint16_t MAIN_X_MAX_ADC    = 1023;
+constexpr uint16_t MAIN_Y_MIN_ADC    = 0;
+constexpr uint16_t MAIN_Y_CENTER_ADC = 567;
+constexpr uint16_t MAIN_Y_MAX_ADC    = 1023;
+static_assert(MAIN_X_MIN_ADC < MAIN_X_CENTER_ADC && MAIN_X_CENTER_ADC < MAIN_X_MAX_ADC && MAIN_X_MAX_ADC <= ADC_MAX,
+              "Invalid main TMR X calibration");
+static_assert(MAIN_Y_MIN_ADC < MAIN_Y_CENTER_ADC && MAIN_Y_CENTER_ADC < MAIN_Y_MAX_ADC && MAIN_Y_MAX_ADC <= ADC_MAX,
+              "Invalid main TMR Y calibration");
+
+// Original C-stick ADC calibration (unchanged).
 constexpr uint16_t CSTICK_X_MIN_ADC    = joystickVoltageToAdc(CSTICK_X_MIN_MV);
 constexpr uint16_t CSTICK_X_CENTER_ADC = joystickVoltageToAdc(CSTICK_X_CENTER_MV);
 constexpr uint16_t CSTICK_X_MAX_ADC    = joystickVoltageToAdc(CSTICK_X_MAX_MV);
