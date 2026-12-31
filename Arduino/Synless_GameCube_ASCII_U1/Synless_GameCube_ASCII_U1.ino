@@ -6,19 +6,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The ATmega32U4 retains an enabled watchdog after a watchdog reset.
+// Clear WDRF and disable it before the Arduino core starts.
+static void earlyWatchdogOff(void) __attribute__((used, naked, section(".init3")));
+static void earlyWatchdogOff(void)
+{
+    MCUSR = 0;
+    wdt_disable();
+}
+
 // ============================================================
 // GAMECUBE ASCII CONTROLLER - U1
 // ATmega32U4
 //
 // USB: XInput (Xbox 360 compatible)
-// UART to U2: Serial1, 500000 baud
+// UART to U2: Serial1, 115200 baud, 8N1, acknowledged mode negotiation
 //
 // Modes controlled by U2:
 //   MODE,QMK
 //   MODE,XINPUT
 //
 // Both motors provide mode-change feedback and host-controlled XInput rumble.
-// Right (PB7): Timer1 PWM, capped at 10% duty cycle to balance the motors.
+// Right (PB7): Timer1 PWM, capped at 7% duty cycle to balance the motors.
 // Left (PE6): Timer3 software PWM, up to full power.
 // Mode-change pulses take priority; host rumble works only in XInput mode.
 
@@ -27,11 +36,18 @@
 // CONFIGURATION
 // ============================================================
 
-constexpr uint32_t UART_BAUD = 500000;
+// Standard 115200 baud; both MCUs must use the same AVR UART divisor.
+// At 16 MHz, U2X=1 and UBRR=16 produce about 117647 actual baud (+2.12%
+// relative to nominal). Both 16 MHz MCUs use this identical setting.
+constexpr uint32_t UART_BAUD = 115200UL;
+static_assert(F_CPU == 16000000UL, "Both controllers must use 16 MHz builds");
+constexpr uint16_t UART_DOUBLE_DIVISOR =
+    (F_CPU + 4UL * UART_BAUD) / (8UL * UART_BAUD) - 1UL;
 constexpr uint16_t BUTTON_DEBOUNCE_MS = 5;
 constexpr uint16_t ANALOG_SAMPLE_MS = 10;
-// Keep U2's 250 ms mouse-data timeout alive while the left stick is held.
-constexpr uint16_t LEFT_JOYSTICK_REFRESH_MS = 100;
+constexpr uint16_t UART_LIVE_PACE_MS = 6;
+constexpr uint16_t BUTTON_STATE_REFRESH_MS = 1000;
+constexpr uint16_t ANALOG_STATE_REFRESH_MS = 100;
 constexpr int16_t JOYSTICK_DEADZONE = 50; // Existing per-axis deadzone for QMK/UART.
 // Circular inner deadzones in calibrated XInput units (0 = disabled).
 constexpr uint16_t XINPUT_LEFT_RADIAL_DEADZONE = 10; // Left TMR stick, approximately 2%.
@@ -45,21 +61,26 @@ constexpr int16_t JOYSTICK_REPORT_STEP = 4;
 constexpr uint16_t TRIGGER_DEADZONE = 12;
 constexpr uint16_t TRIGGER_REPORT_STEP = 4;
 constexpr uint16_t XINPUT_REPORT_MS = 10;
+// Preserve the working 10 ms gamepad reports; back off only on USB errors.
+constexpr uint16_t XINPUT_ERROR_RETRY_MS = 100;
+// U2 is authoritative: actively ask until the selected mode arrives.
+constexpr uint16_t MODE_REQUEST_RETRY_MS = 250;
+constexpr uint16_t MODE_LINK_TIMEOUT_MS = 2500;
+constexpr uint16_t STATE_SNAPSHOT_PACE_MS = 10;
 // Main-stick gain in XInput only, after the radial deadzone.
-constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 105;
+constexpr uint16_t XINPUT_LEFT_STICK_GAIN_PERCENT = 115;
 
-// Measured full-deflection radii (after the left radial deadzone) for the
-// TMR main stick, from the 2026-12-29 calibrated circularity recording.
-// 0 degrees = right, 90 = up (positive firmware Y), 180 = left, 270 = down.
-// Knots every 22.5 degrees; 511 units is the ideal circular radius.
-// The measured profile is intentionally asymmetric. Keep the left gain
-// at 100% to preserve the circular output. Applies only to left XInput.
+// New left TMR gate, measured from the 2026-12-31 recording.
+// Radii are in calibrated XInput units, after the 10-unit radial deadzone.
+// 16 directions, counter-clockwise from right (+X), with +Y up.
+// Gain is unity; the lower-right sector receives its own radial correction.
+constexpr bool XINPUT_LEFT_TMR_CIRCULARITY_ENABLED = true;
 constexpr uint16_t XINPUT_LEFT_TMR_GATE_RADIUS[16] =
 {
-    497, 522, 607, 553,
-    485, 554, 552, 479,
-    488, 447, 446, 404,
-    485, 477, 519, 499
+    509, 486, 472, 489,
+    510, 485, 472, 502,
+    511, 488, 464, 449,
+    482, 395, 435, 432
 };
 // Independent C-stick gate profile, fitted to the 2026-12-29 recording.
 // Same angle convention as the main stick; measured after the right
@@ -75,7 +96,7 @@ constexpr uint16_t XINPUT_RIGHT_CSTICK_GATE_RADIUS[16] =
 constexpr uint16_t FN_STATE_TIMEOUT_MS = 350;
 
 // One-shot mode-change haptics.
-constexpr uint8_t RIGHT_RUMBLE_POWER_PERCENT = 7; // Tested balance: right at 10%, left at 100%.
+constexpr uint8_t RIGHT_RUMBLE_POWER_PERCENT = 7; // Tested balance: right at 7%, left at 100%.
 // Timer3: 16 MHz / 8 / (2047 + 1) = ~977 Hz software PWM on PE6.
 constexpr uint16_t LEFT_RUMBLE_PWM_TOP = 2047;
 // PB7/OC1C also runs at ~977 Hz (Timer1 Fast PWM, 8-bit, prescaler 64).
@@ -109,14 +130,14 @@ constexpr uint16_t joystickVoltageToAdc(uint16_t voltageMv)
            JOYSTICK_CALIBRATION_AVCC_MV;
 }
 
-// Left main TMR joystick (LEFT_X/LEFT_Y): measured ADC calibration.
-// Center and endpoints measured in XInput mode on 2026-12-29.
-constexpr uint16_t MAIN_X_MIN_ADC    = 27;
-constexpr uint16_t MAIN_X_CENTER_ADC = 451;
-constexpr uint16_t MAIN_X_MAX_ADC    = 1023;
-constexpr uint16_t MAIN_Y_MIN_ADC    = 0;
-constexpr uint16_t MAIN_Y_CENTER_ADC = 567;
-constexpr uint16_t MAIN_Y_MAX_ADC    = 1023;
+// Left main TMR joystick (LEFT_X/LEFT_Y): calibrated 2026-12-31.
+// Fixed 10-bit ADC center and asymmetric endpoints; no startup recentering.
+constexpr uint16_t MAIN_X_MIN_ADC    = 217;
+constexpr uint16_t MAIN_X_CENTER_ADC = 534;
+constexpr uint16_t MAIN_X_MAX_ADC    = 885;
+constexpr uint16_t MAIN_Y_MIN_ADC    = 207;
+constexpr uint16_t MAIN_Y_CENTER_ADC = 500;
+constexpr uint16_t MAIN_Y_MAX_ADC    = 829;
 static_assert(MAIN_X_MIN_ADC < MAIN_X_CENTER_ADC && MAIN_X_CENTER_ADC < MAIN_X_MAX_ADC && MAIN_X_MAX_ADC <= ADC_MAX,
               "Invalid main TMR X calibration");
 static_assert(MAIN_Y_MIN_ADC < MAIN_Y_CENTER_ADC && MAIN_Y_CENTER_ADC < MAIN_Y_MAX_ADC && MAIN_Y_MAX_ADC <= ADC_MAX,
@@ -144,7 +165,12 @@ enum OperatingMode : uint8_t
 // U2 will eventually synchronize the selected mode.
 
 OperatingMode operatingMode = MODE_QMK;
+bool modeSynchronized = false;
+bool uartStarted = false;
+uint32_t lastModeRequestAt = 0;
+uint32_t lastModeReceivedAt = 0;
 uint32_t lastXInputReport = 0;
+uint16_t nextXInputReportInterval = XINPUT_REPORT_MS;
 
 // Fn is scanned by U2, not by this microcontroller.
 bool fnHeld = false;
@@ -158,10 +184,12 @@ bool zShifted = false;
 // Explicit declaration prevents the Arduino IDE from auto-generating
 // this prototype before the OperatingMode enum is defined.
 void setOperatingMode(OperatingMode newMode);
+void cancelStateSnapshot();
 
 // Both motors support mode-change feedback and XInput host rumble.
 void startModeRumblePattern(OperatingMode newMode);
 void updateModeRumble();
+void stopModeRumble();
 void onXInputReceive(uint8_t packetType);
 
 // ============================================================
@@ -230,6 +258,7 @@ enum GameCubeButton : uint8_t
     GC_Z,
     GC_L,
     GC_R,
+    GC_JOY_BTN, // PE2 (physical pin 33), left-stick click
     GC_BUTTON_COUNT
 };
 
@@ -246,7 +275,8 @@ const char* const buttonNames[GC_BUTTON_COUNT] =
     "Y",
     "Z",
     "L",
-    "R"
+    "R",
+    "JOY_BTN"
 };
 
 struct ButtonState
@@ -257,9 +287,24 @@ struct ButtonState
 };
 
 ButtonState buttons[GC_BUTTON_COUNT] = {};
+static_assert(GC_BUTTON_COUNT <= 16, "Button mask must fit in 16 bits");
 uint16_t buttonMask = 0;
 uint32_t lastAnalogSample = 0;
-uint32_t lastLeftJoystickRefresh = 0;
+// Bound live UART traffic so the QMK matrix task can keep up.
+bool liveStateReady = false;
+bool lastReportedButton[GC_BUTTON_COUNT];
+uint32_t lastButtonSentAt[GC_BUTTON_COUNT] = {};
+uint32_t lastAnalogSentAt[ANALOG_COUNT] = {};
+uint32_t lastLiveFieldAt = 0;
+uint8_t nextButton = 0;
+uint8_t nextAnalog = 0;
+
+// A snapshot is paced from loop(), rather than blocking U1 for ~200 ms.
+bool snapshotActive = false;
+bool snapshotButtons[GC_BUTTON_COUNT];
+int16_t snapshotAnalog[ANALOG_COUNT];
+uint8_t snapshotField = 0;
+uint32_t snapshotLastAt = 0;
 
 // ============================================================
 // UART OUTPUT
@@ -267,7 +312,7 @@ uint32_t lastLeftJoystickRefresh = 0;
 
 void sendLine(const char* message)
 {
-    Serial1.println(message);
+    if (uartStarted) Serial1.println(message);
 }
 
 void sendAnalog(uint8_t index, int16_t value)
@@ -422,7 +467,8 @@ void applyStickCircularity(int16_t &x, int16_t &y, const uint16_t *gateRadius)
 // Separate profiles ensure that C-stick tuning cannot change main-stick output.
 void applyLeftTmrCircularity(int16_t &x, int16_t &y)
 {
-    applyStickCircularity(x, y, XINPUT_LEFT_TMR_GATE_RADIUS);
+    if (XINPUT_LEFT_TMR_CIRCULARITY_ENABLED)
+        applyStickCircularity(x, y, XINPUT_LEFT_TMR_GATE_RADIUS);
 }
 
 void applyRightCstickCircularity(int16_t &x, int16_t &y)
@@ -470,10 +516,11 @@ void updateXInputState()
     XInput.setButton(BUTTON_RB, zPressed && !zShifted);
     XInput.setButton(BUTTON_LB, zPressed && zShifted);
 
-    // Preserve the existing digital L/R trigger-click mappings to L3/R3.
-
-    XInput.setButton(BUTTON_L3, buttons[GC_L].stable);
-    XInput.setButton(BUTTON_R3, buttons[GC_R].stable);
+    // Only the dedicated PE2 left-stick click activates L3.
+    // Digital L/R trigger end-stop switches remain available to QMK,
+    // but have no XInput button mapping. Analog LT/RT remain unchanged.
+    XInput.setButton(BUTTON_L3, buttons[GC_JOY_BTN].stable);
+    XInput.setButton(BUTTON_R3, false);
 
     // XInput joystick range is calibrated relative to center:
     // approximately -512 to +511.
@@ -498,26 +545,22 @@ void updateXInputState()
 
 void sendXInputReport()
 {
-    const uint32_t now = millis();
-
-    if ((uint32_t)(now - lastXInputReport) < XINPUT_REPORT_MS)
-    {
+    // As in the working firmware, report both the active and neutral states.
+    // Never wait for a USB host connection in the UART/control loop.
+    if (!XInput.connected())
         return;
-    }
+    const uint32_t now = millis();
+    if ((uint32_t)(now - lastXInputReport) < nextXInputReportInterval)
+        return;
 
-    lastXInputReport = now;
-
-    if (operatingMode == MODE_XINPUT)
-    {
+    if (modeSynchronized && operatingMode == MODE_XINPUT)
         updateXInputState();
-
-    }
     else
-    {
         setNeutralXInputState();
-    }
 
-    XInput.send();
+    const int result = XInput.send();
+    lastXInputReport = millis();
+    nextXInputReportInterval = result < 0 ? XINPUT_ERROR_RETRY_MS : XINPUT_REPORT_MS;
 }
 
 // ============================================================
@@ -526,29 +569,33 @@ void sendXInputReport()
 
 void setOperatingMode(OperatingMode newMode)
 {
+    const bool firstSync = !modeSynchronized;
+    modeSynchronized = true;
+    lastModeReceivedAt = millis();
+    // ACK every valid mode frame, even an unchanged periodic refresh.
+    sendLine(newMode == MODE_XINPUT ? "MODE,ACK,XINPUT" : "MODE,ACK,QMK");
     if (operatingMode == newMode)
-    {
         return;
-    }
 
     operatingMode = newMode;
-    // One-shot tactile confirmation on both motors.
-    startModeRumblePattern(newMode);
+
+    liveStateReady = false;
+    if (operatingMode == MODE_XINPUT)
+        cancelStateSnapshot();
+
+    // The first MODE message is synchronization, not a user mode change.
+    // Avoid a full-power motor pulse while USB power is still settling.
+    if (!firstSync)
+        startModeRumblePattern(newMode);
 
     if (operatingMode == MODE_QMK)
-    {
-        // Immediately release all XInput controls.
         setNeutralXInputState();
-
-    }
     else
-    {
-        // Immediately synchronize held controller inputs.
         updateXInputState();
-    }
 
-    XInput.send();
-    lastXInputReport = millis();
+    // Expedite the next ordinary USB report; keep UART callbacks non-blocking.
+    nextXInputReportInterval = XINPUT_REPORT_MS;
+    lastXInputReport = millis() - XINPUT_REPORT_MS;
 }
 
 // ============================================================
@@ -560,59 +607,140 @@ char uartCommand[UART_COMMAND_SIZE];
 uint8_t uartCommandLength = 0;
 bool uartCommandOverflow = false;
 
-// Capture a coherent snapshot before transmitting its fields.
-
-// Preserve the original 10 ms UART pacing while servicing timed rumble patterns.
-void snapshotPacingDelay()
+// The UART link is not allowed to depend on either MCU's boot order.
+// A leading delimiter clears a partial frame left over from a brownout.
+void sendModeRequest()
 {
-    const uint32_t start = millis();
-    while ((uint32_t)(millis() - start) < 10UL)
-    {
-        updateModeRumble();
-        delay(1);
-    }
+    Serial1.println();
+    Serial1.println(F("GET,MODE"));
+    lastModeRequestAt = millis();
 }
 
+void initializeUartLink()
+{
+    // Establish UART idle HIGH before enabling the hardware peripheral.
+    // 32U4 USART1: PD2 = RXD, PD3 = TXD.
+    DDRD &= (uint8_t)~_BV(PD2);
+    PORTD |= _BV(PD2);
+    PORTD |= _BV(PD3);
+    DDRD |= _BV(PD3);
+    Serial1.begin(UART_BAUD, SERIAL_8N1);
+
+    // Match U2's explicit 115200 configuration. Use asynchronous
+    // double-speed (8 samples/bit), with the same rounded divisor as
+    // both 16 MHz drivers, retaining the interrupt/ring-buffer setup.
+    const uint8_t savedSreg = SREG;
+    cli();
+    UCSR1A = _BV(U2X1);  // U2X1=1, MPCM1=0
+    UBRR1H = (uint8_t)(UART_DOUBLE_DIVISOR >> 8);
+    UBRR1L = (uint8_t)UART_DOUBLE_DIVISOR;
+    UCSR1C = _BV(UCSZ11) | _BV(UCSZ10);
+    UCSR1B &= (uint8_t)~_BV(UCSZ12);
+    SREG = savedSreg;
+
+    // Begin with an empty command parser.
+    uartCommandLength = 0;
+    uartCommandOverflow = false;
+    uartStarted = true;
+    sendModeRequest();
+}
+
+void serviceUartLink()
+{
+    const uint32_t now = millis();
+
+    // A valid periodic MODE is the lease on U2's selected mode.
+    // Recover at protocol level only; no automatic hardware or USB resets.
+    if (modeSynchronized &&
+        (uint32_t)(now - lastModeReceivedAt) >= MODE_LINK_TIMEOUT_MS)
+    {
+        modeSynchronized = false;
+        operatingMode = MODE_QMK;
+        fnHeld = false;
+        liveStateReady = false;
+        stopModeRumble();
+        cancelStateSnapshot();
+        setNeutralXInputState();
+        nextXInputReportInterval = XINPUT_REPORT_MS;
+        lastXInputReport = now - XINPUT_REPORT_MS;
+        sendModeRequest();
+        return;
+    }
+
+    if (!modeSynchronized &&
+        (uint32_t)(now - lastModeRequestAt) >= MODE_REQUEST_RETRY_MS)
+        sendModeRequest();
+}
+
+// Capture a coherent state, but transmit at most one paced field per
+// iteration. No USB or UART command handling is paused during a snapshot.
 void sendFullState()
 {
-    bool buttonSnapshot[GC_BUTTON_COUNT];
-    int16_t analogSnapshot[ANALOG_COUNT];
+    if (!modeSynchronized || operatingMode != MODE_QMK || snapshotActive)
+        return;
 
-    for (uint8_t i = 0; i < GC_BUTTON_COUNT; i++)
+    for (uint8_t i = 0; i < GC_BUTTON_COUNT; ++i)
+        snapshotButtons[i] = buttons[i].stable;
+    for (uint8_t i = 0; i < ANALOG_COUNT; ++i)
+        snapshotAnalog[i] = analogOutput[i];
+
+    snapshotField = 0;
+    snapshotActive = true;
+    liveStateReady = false;
+    sendLine("STATE,BEGIN");
+    snapshotLastAt = millis();
+}
+
+void cancelStateSnapshot()
+{
+    if (!snapshotActive)
+        return;
+    snapshotActive = false;
+    liveStateReady = false;
+    // Let U2 close a discarded partial snapshot immediately.
+    sendLine("STATE,END");
+}
+
+void serviceStateSnapshot()
+{
+    if (!snapshotActive ||
+        (uint32_t)(millis() - snapshotLastAt) < STATE_SNAPSHOT_PACE_MS)
+        return;
+
+    if (snapshotField < GC_BUTTON_COUNT)
     {
-        buttonSnapshot[i] = buttons[i].stable;
+        sendButton(snapshotField, snapshotButtons[snapshotField]);
+        ++snapshotField;
     }
-
-    for (uint8_t i = 0; i < ANALOG_COUNT; i++)
+    else if (snapshotField < GC_BUTTON_COUNT + ANALOG_COUNT)
     {
-        analogSnapshot[i] = analogOutput[i];
+        const uint8_t i = snapshotField - GC_BUTTON_COUNT;
+        sendAnalog(i, snapshotAnalog[i]);
+        ++snapshotField;
     }
-
-    // Snapshots are sent only to U2.
-    // Preserve pacing to avoid UART RX buffer overflow.
-
-    Serial1.println(F("STATE,BEGIN"));
-
-    snapshotPacingDelay();
-
-    char message[32];
-
-    for (uint8_t i = 0; i < GC_BUTTON_COUNT; i++)
+    else
     {
-        snprintf(message,sizeof(message),"BTN,%s,%u",buttonNames[i],buttonSnapshot[i] ? 1U : 0U);
-        Serial1.println(message);
-        snapshotPacingDelay();
+        sendLine("STATE,END");
+        snapshotActive = false;
+
+        // The captured state is now U2's baseline. Reconcile current
+        // samples through paced live reporting (never burst a whole state).
+        const uint32_t now = millis();
+        for (uint8_t i = 0; i < GC_BUTTON_COUNT; ++i)
+        {
+            lastReportedButton[i] = snapshotButtons[i];
+            lastButtonSentAt[i] = now;
+        }
+        for (uint8_t i = 0; i < ANALOG_COUNT; ++i)
+        {
+            lastReportedAnalog[i] = snapshotAnalog[i];
+            lastAnalogSentAt[i] = now;
+        }
+        lastLiveFieldAt = now;
+        nextButton = nextAnalog = 0;
+        liveStateReady = true;
     }
-
-    for (uint8_t i = 0; i < ANALOG_COUNT; i++)
-    {
-        snprintf(message,sizeof(message),"ANA,%s,%d",analogNames[i],(int)analogSnapshot[i]);
-        Serial1.println(message);
-        snapshotPacingDelay();
-
-    }
-
-    Serial1.println(F("STATE,END"));
+    snapshotLastAt = millis();
 }
 
 // Enter the Caterina/Leonardo bootloader on U1.
@@ -753,6 +881,11 @@ void configureButtons()
 
     DDRD &= ~maskD;
     PORTD |= maskD;
+
+    // PE2 / HWB (physical pin 33) is now the joystick button, wired to GND.
+    // The former LED driver has been removed. Never configure PE2 as output.
+    DDRE &= (uint8_t)~_BV(PE2);
+    PORTE |= _BV(PE2); // Internal pull-up: released HIGH, pressed LOW.
 }
 
 // ============================================================
@@ -830,6 +963,8 @@ bool readButton(uint8_t index)
             return !(PINC & _BV(PC6));
         case GC_R:
             return !(PINB & _BV(PB0));
+        case GC_JOY_BTN:
+            return !(PINE & _BV(PE2));
         default:
             return false;
     }
@@ -864,7 +999,6 @@ void updateButton(uint8_t index, bool pressed)
             buttonMask &= (uint16_t)~bit;
         }
 
-        sendButton(index, pressed);
     }
 }
 
@@ -987,9 +1121,6 @@ void scanAnalog()
     }
 
     lastAnalogSample = now;
-    const bool refreshLeftJoystick =
-        (uint32_t)(now - lastLeftJoystickRefresh) >= LEFT_JOYSTICK_REFRESH_MS;
-
     for (uint8_t i = 0; i < ANALOG_COUNT; i++)
     {
         // Discard the first conversion after switching ADC channels.
@@ -1012,19 +1143,54 @@ void scanAnalog()
 
         analogOutput[i] = value;
 
-        // Send changes immediately. Also refresh BOTH left-stick axes
-        // every 100 ms so a held position cannot expire in U2.
-        if (shouldReportAnalog(i, value) ||
-            (refreshLeftJoystick && (i == LEFT_X || i == LEFT_Y)))
+    }
+}
+
+// Prefer changed button states, then refresh held/released buttons, then
+// report changed/periodic axes round-robin. Periodic refresh repairs a lost
+// release or scroll-center update without requiring a new mode switch.
+void serviceLiveState()
+{
+    if (!modeSynchronized || operatingMode != MODE_QMK || snapshotActive ||
+        !liveStateReady)
+        return;
+
+    const uint32_t now = millis();
+    if ((uint32_t)(now - lastLiveFieldAt) < UART_LIVE_PACE_MS)
+        return;
+
+    for (uint8_t pass = 0; pass < 2; ++pass)
+    {
+        for (uint8_t n = 0; n < GC_BUTTON_COUNT; ++n)
         {
-            sendAnalog(i, value);
-            lastReportedAnalog[i] = value;
+            const uint8_t i = (nextButton + n) % GC_BUTTON_COUNT;
+            const bool changed = buttons[i].stable != lastReportedButton[i];
+            const bool refresh = (uint32_t)(now - lastButtonSentAt[i]) >= BUTTON_STATE_REFRESH_MS;
+            if ((pass == 0 && changed) || (pass == 1 && refresh))
+            {
+                sendButton(i, buttons[i].stable);
+                lastReportedButton[i] = buttons[i].stable;
+                lastButtonSentAt[i] = now;
+                nextButton = (i + 1) % GC_BUTTON_COUNT;
+                lastLiveFieldAt = now;
+                return;
+            }
         }
     }
 
-    if (refreshLeftJoystick)
+    for (uint8_t n = 0; n < ANALOG_COUNT; ++n)
     {
-        lastLeftJoystickRefresh = now;
+        const uint8_t i = (nextAnalog + n) % ANALOG_COUNT;
+        if (shouldReportAnalog(i, analogOutput[i]) ||
+            (uint32_t)(now - lastAnalogSentAt[i]) >= ANALOG_STATE_REFRESH_MS)
+        {
+            sendAnalog(i, analogOutput[i]);
+            lastReportedAnalog[i] = analogOutput[i];
+            lastAnalogSentAt[i] = now;
+            nextAnalog = (i + 1) % ANALOG_COUNT;
+            lastLiveFieldAt = now;
+            return;
+        }
     }
 }
 
@@ -1035,7 +1201,6 @@ void scanAnalog()
 void initializeState()
 {
     const uint32_t now = millis();
-    lastLeftJoystickRefresh = now;
 
     for (uint8_t i = 0; i < ANALOG_COUNT; i++)
     {
@@ -1081,113 +1246,9 @@ void initializeState()
 }
 
 // ============================================================
-// SK6805-EC10 LEDS - PE2, 16 MHz, 800 kHz GRB
-// Four LEDs blink red (32/255) at 400 ms ON / 400 ms OFF.
-// The 120 us wire transfer briefly masks interrupts.
-// ============================================================
-
-#if F_CPU != 16000000UL
-#error "PE2 LED driver requires F_CPU = 16000000UL"
-#endif
-
-constexpr uint8_t LED_COUNT = 4;
-constexpr uint8_t LED_RED = 32;
-constexpr uint32_t LED_PHASE_MS = 400;
-
-uint32_t lastLedChange = 0;
-bool ledsOn = true;
-
-// GRB order; extra byte provides safe lookahead for the AVR assembly.
-uint8_t ledFrame[LED_COUNT * 3 + 1] = {};
-
-void sendLedFrame()
-{
-    volatile uint8_t* port = &PORTE;
-    const uint8_t pinMask = _BV(PE2);
-    // Snapshot the entire port with interrupts masked to preserve
-    // timing and the state of other PORTE pins.
-    const uint8_t savedSreg = SREG;
-    cli();
-    const uint8_t hi = PORTE | pinMask;
-    const uint8_t lo = PORTE & (uint8_t)~pinMask;
-    const uint8_t* ptr = ledFrame;
-    uint16_t count = LED_COUNT * 3;
-    uint8_t byte = *ptr++;
-    uint8_t next = lo;
-    uint8_t bit = 8;
-
-    // Timing sequence adapted from the Adafruit NeoPixel AVR 16 MHz
-    // 800 kHz driver. 20 CPU cycles per bit, including byte boundaries.
-    asm volatile(
-        "head20%=:\n\t"
-        "st   %a[port], %[hi]\n\t"
-        "sbrc %[byte], 7\n\t"
-        "mov  %[next], %[hi]\n\t"
-        "dec  %[bit]\n\t"
-        "st   %a[port], %[next]\n\t"
-        "mov  %[next], %[lo]\n\t"
-        "breq nextbyte20%=\n\t"
-        "rol  %[byte]\n\t"
-        "rjmp .+0\n\t"
-        "nop\n\t"
-        "st   %a[port], %[lo]\n\t"
-        "nop\n\t"
-        "rjmp .+0\n\t"
-        "rjmp head20%=\n\t"
-        "nextbyte20%=:\n\t"
-        "ldi  %[bit], 8\n\t"
-        "ld   %[byte], %a[ptr]+\n\t"
-        "st   %a[port], %[lo]\n\t"
-        "nop\n\t"
-        "sbiw %[count], 1\n\t"
-        "brne head20%=\n\t"
-        : [port] "+e"(port), [byte] "+r"(byte),
-          [bit] "+r"(bit), [next] "+r"(next),
-          [count] "+w"(count)
-        : [ptr] "e"(ptr), [hi] "r"(hi), [lo] "r"(lo)
-        : "memory"
-    );
-    SREG = savedSreg;
-}
-
-void setLedState(bool on)
-{
-    for (uint8_t i = 0; i < LED_COUNT; ++i)
-    {
-        ledFrame[i * 3 + 0] = 0;                // Green
-        ledFrame[i * 3 + 1] = on ? LED_RED : 0; // Red
-        ledFrame[i * 3 + 2] = 0;                // Blue
-    }
-    sendLedFrame();
-}
-
-void initializeLeds()
-{
-    PORTE &= (uint8_t)~_BV(PE2);
-    DDRE |= _BV(PE2);
-    // Startup low interval provides the LED reset/latch time.
-    delayMicroseconds(300);
-    ledsOn = true;
-    setLedState(ledsOn);
-    lastLedChange = millis();
-}
-
-void updateLeds()
-{
-    const uint32_t now = millis();
-    if ((uint32_t)(now - lastLedChange) < LED_PHASE_MS)
-    {
-        return;
-    }
-    lastLedChange = now;
-    ledsOn = !ledsOn;
-    setLedState(ledsOn);
-}
-
-// ============================================================
 // BOTH RUMBLE MOTORS: MODE FEEDBACK + XINPUT HOST RUMBLE
 // ============================================================
-// Right PB7/OC1C: Timer1 hardware PWM, duty capped at 10%.
+// Right PB7/OC1C: Timer1 hardware PWM, duty capped at 7%.
 // Left PE6: Timer3 interrupt-driven software PWM, 0-255 intensity.
 // The USB callback runs in an ISR and only saves host commands.
 // No blocking delays; mode-change patterns override host rumble.
@@ -1264,6 +1325,14 @@ void setRumbleMotorDuty(uint8_t leftDuty, uint8_t rightDuty)
             TCCR1A |= _BV(COM1C1);
         }
     }
+}
+
+void stopModeRumble()
+{
+    hostLeftRumble = 0;
+    hostRightRumble = 0;
+    modeRumblePattern = RUMBLE_PATTERN_NONE;
+    setRumbleMotorDuty(0, 0);
 }
 
 void initializeModeRumble()
@@ -1348,7 +1417,7 @@ void updateModeRumble()
     }
 
     // Game rumble is accepted only while operating in XInput mode.
-    // 0..255 host values map to 0..255 on PE6, but only 0..10% on PB7.
+    // 0..255 host values map to 0..255 on PE6, but only 0..7% on PB7.
     if (operatingMode == MODE_XINPUT && XInput.connected())
     {
         const uint8_t left = hostLeftRumble;
@@ -1369,42 +1438,27 @@ void updateModeRumble()
 
 void setup()
 {
+    // Normal hardware startup; no debug reports, USB detach or boot delay.
     // Ensure both motors are OFF at the earliest opportunity.
     initializeModeRumble();
-
-    // Disable JTAG before configuring or reading any analog input.
     disableJtag();
 
-    // Physical UART to U2.
-
-    Serial1.begin(UART_BAUD);
     configureButtons();
     configureAnalog();
     initializeState();
 
-    // Calibrated joystick offsets:
-    // -512 through +511.
-
     XInput.setJoystickRange(-512, 511);
-
-    // Calibrated analog triggers:
-    // 0 through 1023.
-
     XInput.setTriggerRange(0, ADC_MAX);
-
-    // Build one complete report before sending.
-
     XInput.setAutoSend(false);
     XInput.setReceiveCallback(onXInputReceive);
     XInput.begin();
-
-    // Safe startup: neutral XInput state.
-
     setNeutralXInputState();
-    XInput.send();
+
+    // Fail-safe default is QMK. U2's acknowledged choice overrides it.
     operatingMode = MODE_QMK;
+    modeSynchronized = false;
     lastXInputReport = millis();
-    initializeLeds();
+    initializeUartLink();
 }
 
 // ============================================================
@@ -1413,16 +1467,13 @@ void setup()
 
 void loop()
 {
-    updateLeds();
+    // Service incoming commands before scanning or sending any report.
+    receiveUartCommands();
+    serviceUartLink();
     updateModeRumble();
     scanButtons();
     scanAnalog();
-
-    // Receive GET,STATE, MODE and FN commands from U2.
-
-    receiveUartCommands();
-
-    // Report current gamepad state or neutral state.
-
+    serviceStateSnapshot();
+    serviceLiveState();
     sendXInputReport();
 }
