@@ -9,13 +9,25 @@
 #include "quantum.h"
 #include "host.h"
 #include "uart.h"
+#if defined(__AVR_ATmega32U4__)
+#    include <avr/io.h>
+#    include <avr/interrupt.h>
+#endif
 
-#define CONTROLLER_BAUD 500000UL
+// Must match U1. Both 16 MHz MCUs use U2X=1 and UBRR=16.
+#define CONTROLLER_BAUD 115200UL
 #define CONTROLLER_LINE_SIZE 32
-#define CONTROLLER_SNAPSHOT_TIMEOUT_MS 250
+#define CONTROLLER_SNAPSHOT_TIMEOUT_MS 500
 #define CONTROLLER_SNAPSHOT_RETRY_MS 1000
 #define CONTROLLER_MODE_SYNC_INTERVAL_MS 1000
+#define CONTROLLER_MODE_RETRY_INTERVAL_MS 250
+#define CONTROLLER_MODE_ACK_TIMEOUT_MS 2500
 #define CONTROLLER_FN_SYNC_INTERVAL_MS 100
+
+// Default at power-on: true = XInput, false = QMK keyboard/mouse.
+#ifndef CONTROLLER_START_IN_XINPUT
+#    define CONTROLLER_START_IN_XINPUT false
+#endif
 
 // Left joystick mouse (QMK mode only).
 #define CONTROLLER_MOUSE_INTERVAL_MS 10
@@ -36,8 +48,12 @@ typedef enum {
     CONTROLLER_MODE_XINPUT
 } controller_mode_t;
 
-static controller_mode_t controller_mode = CONTROLLER_MODE_QMK;
+#define CONTROLLER_STARTUP_MODE (CONTROLLER_START_IN_XINPUT ? CONTROLLER_MODE_XINPUT : CONTROLLER_MODE_QMK)
+
+static controller_mode_t controller_mode = CONTROLLER_STARTUP_MODE;
 static bool controller_mode_sync_pending = true;
+static bool controller_mode_acknowledged = false;
+static uint32_t controller_mode_last_ack_at = 0;
 static uint32_t controller_mode_last_sync_at = 0;
 static bool controller_fn_last_state = false;
 static bool controller_fn_sync_pending = true;
@@ -49,10 +65,10 @@ static uint32_t mouse_last_report_at = 0;
 static bool mouse_has_sample = false;
 // HID buttons for GameCube A/B/X/Y (only sent by U2 in QMK mode).
 static uint8_t controller_mouse_buttons = 0;
-// U1 reports joystick values only when they change. Keep the last C-stick
-// position so scrolling continues until the stick returns to center.
+// Keep the last C-stick direction, protected by periodic U1 refreshes.
 static int16_t scroll_rx = 0;
 static int16_t scroll_ry = 0;
+static uint32_t scroll_last_sample_at = 0;
 static uint32_t scroll_last_report_at = 0;
 
 static char line_buffer[CONTROLLER_LINE_SIZE];
@@ -65,6 +81,10 @@ typedef struct {
     bool pressed;
     bool physical_pressed;
 } controller_button_t;
+
+// JOY_BTN has its own identity and maps to a mouse button, not a keyboard key.
+// Keep this index in sync with the designated entry below.
+enum { CONTROLLER_JOY_BUTTON_INDEX = 12 };
 
 static controller_button_t controller_buttons[] = {
     {"UP", KC_UP, false, false},
@@ -79,10 +99,12 @@ static controller_button_t controller_buttons[] = {
     {"Z", KC_Z, false, false},
     {"L", KC_L, false, false},
     {"R", KC_R, false, false},
+    [CONTROLLER_JOY_BUTTON_INDEX] = {"JOY_BTN", KC_NO, false, false},
 };
 
 #define CONTROLLER_BUTTON_COUNT (sizeof(controller_buttons) / sizeof(controller_buttons[0]))
 #define CONTROLLER_ALL_BUTTONS_MASK ((uint16_t)((1UL << CONTROLLER_BUTTON_COUNT) - 1UL))
+_Static_assert(CONTROLLER_BUTTON_COUNT <= 16, "Button mask must fit in 16 bits");
 
 static const char *const controller_analog_names[] = {
     "LX", "LY", "RX", "RY", "LT", "RT"
@@ -95,9 +117,10 @@ static bool snapshot_active = false;
 static bool snapshot_buttons[CONTROLLER_BUTTON_COUNT];
 static uint16_t snapshot_received_mask = 0;
 static uint8_t snapshot_analog_received_mask = 0;
+static int16_t snapshot_analog[CONTROLLER_ANALOG_COUNT];
 static uint32_t snapshot_started_at = 0;
 static uint32_t snapshot_last_request_at = 0;
-static bool snapshot_request_pending = true;
+static bool snapshot_request_pending = (CONTROLLER_STARTUP_MODE == CONTROLLER_MODE_QMK);
 static bool snapshot_request_in_flight = false;
 static bool snapshot_ignored = false;
 static uint32_t snapshot_ignored_at = 0;
@@ -128,6 +151,7 @@ static void controller_mouse_receive_analog(const char *line) {
     } else {
         if (is_rx) scroll_rx = (int16_t)value;
         else scroll_ry = (int16_t)value;
+        scroll_last_sample_at = timer_read32();
     }
 }
 
@@ -227,7 +251,9 @@ static void controller_mouse_task(void) {
         }
     }
 
-    // U1 sends RX/RY only on change: use the stored position every interval.
+    // Stop stale scrolling if a stream is interrupted; U1 refreshes every axis.
+    if (timer_elapsed32(scroll_last_sample_at) >= CONTROLLER_MOUSE_STALE_MS)
+        scroll_rx = scroll_ry = 0;
     if ((uint32_t)(now - scroll_last_report_at) >= CONTROLLER_SCROLL_INTERVAL_MS) {
         scroll_last_report_at = now;
         report.v = controller_scroll_step(scroll_ry);
@@ -239,11 +265,14 @@ static void controller_mouse_task(void) {
     }
 }
 
-// QMK-mode GameCube A/B/X/Y/Z buttons become USB mouse buttons.
+// QMK-mode GameCube A/B/X/Y/Z and joystick click become USB mouse buttons.
 // Windows/browser standard: button 4 = Back; button 5 = Forward.
 // Physical keyboard A/B/X/Y/Z remain ordinary letter keys in keymap.c.
-static uint8_t controller_gamecube_mouse_button(uint16_t keycode) {
-    switch (keycode) {
+static uint8_t controller_gamecube_mouse_button(const controller_button_t *button) {
+    if (button == &controller_buttons[CONTROLLER_JOY_BUTTON_INDEX]) {
+        return MOUSE_BTN3; // Physical left-stick click = middle mouse button
+    }
+    switch (button->keycode) {
         case KC_A: return MOUSE_BTN1; // GameCube A = left click
         case KC_B: return MOUSE_BTN2; // GameCube B = right click
         case KC_Z: return MOUSE_BTN3; // GameCube Z = middle click
@@ -257,12 +286,26 @@ static void controller_update_usb_key(controller_button_t *button, bool was_pres
     const bool is_pressed = button->pressed || button->physical_pressed;
     if (was_pressed == is_pressed) return;
 
-    const uint8_t mouse_button = controller_gamecube_mouse_button(button->keycode);
+    const uint8_t mouse_button = controller_gamecube_mouse_button(button);
     if (mouse_button != 0) {
-        if (is_pressed) controller_mouse_buttons |= mouse_button;
-        else controller_mouse_buttons &= (uint8_t)~mouse_button;
+        // Z and JOY_BTN share middle click. Keep the HID button held while
+        // either physical control is down; releasing one must not release both.
+        bool held = false;
+        for (size_t i = 0; i < CONTROLLER_BUTTON_COUNT; i++) {
+            const controller_button_t *source = &controller_buttons[i];
+            if (controller_gamecube_mouse_button(source) == mouse_button &&
+                (source->pressed || source->physical_pressed)) {
+                held = true;
+                break;
+            }
+        }
 
-        // Send on both edges; subsequent motion and scroll packets must
+        const uint8_t previous = controller_mouse_buttons;
+        if (held) controller_mouse_buttons |= mouse_button;
+        else controller_mouse_buttons &= (uint8_t)~mouse_button;
+        if (previous == controller_mouse_buttons) return;
+
+        // Send on both HID edges; subsequent motion and scroll packets must
         // continue carrying the held buttons for click-and-drag.
         report_mouse_t report = {0};
         report.buttons = controller_mouse_buttons;
@@ -270,13 +313,16 @@ static void controller_update_usb_key(controller_button_t *button, bool was_pres
         return;
     }
 
+    // An unassigned keyboard key must never generate a keyboard report.
+    if (button->keycode == KC_NO) return;
+
     // Start (KC_MPLY), D-pad, L and R retain their existing behavior.
     if (is_pressed) register_code16(button->keycode);
     else unregister_code16(button->keycode);
 }
 
 static void controller_snapshot_begin(void) {
-    if (!snapshot_request_in_flight || controller_mode != CONTROLLER_MODE_QMK) {
+    if (!controller_mode_acknowledged || !snapshot_request_in_flight || controller_mode != CONTROLLER_MODE_QMK) {
         // An unsolicited or stale snapshot must not generate key events.
         snapshot_ignored = true;
         snapshot_ignored_at = timer_read32();
@@ -314,22 +360,17 @@ static bool controller_snapshot_store_analog(const char *line) {
 
     const size_t name_length = (size_t)(comma - name);
     const char *value = comma + 1;
-    if (*value == '-') {
-        value++;
-    }
-    if (*value == '\0') {
-        return false;
-    }
-    while (*value != '\0') {
-        if (*value < '0' || *value > '9') {
-            return false;
-        }
-        value++;
-    }
+    char *end = NULL;
+    const long parsed = strtol(value, &end, 10);
+    if (end == value || *end != '\0') return false;
 
     for (size_t i = 0; i < CONTROLLER_ANALOG_COUNT; i++) {
         if (strlen(controller_analog_names[i]) == name_length &&
             strncmp(controller_analog_names[i], name, name_length) == 0) {
+            if (i < 4 ? (parsed < -512 || parsed > 511)
+                      : (parsed < 0 || parsed > 1023))
+                return false;
+            snapshot_analog[i] = (int16_t)parsed;
             snapshot_analog_received_mask |= (uint8_t)(1U << i);
             return true;
         }
@@ -362,10 +403,67 @@ static void controller_snapshot_end(void) {
         button->pressed = pressed;
         controller_update_usb_key(button, was_pressed);
     }
+    mouse_lx = snapshot_analog[0];
+    mouse_ly = snapshot_analog[1];
+    scroll_rx = snapshot_analog[2];
+    scroll_ry = snapshot_analog[3];
+    mouse_last_sample_at = scroll_last_sample_at = timer_read32();
+    mouse_has_sample = true;
     snapshot_synchronized = true;
 }
 
+// A mode request can arrive after U1 alone resets or its USART restarts,
+// regardless of snapshot state. Clear old remote input state.
+// Release only U1-originated controls; keep U2's physical keyboard keys.
+static void controller_handle_u1_ready(void) {
+    for (size_t i = 0; i < CONTROLLER_BUTTON_COUNT; ++i) {
+        controller_button_t *button = &controller_buttons[i];
+        if (!button->pressed) continue;
+        const bool was_pressed = button->pressed || button->physical_pressed;
+        button->pressed = false;
+        controller_update_usb_key(button, was_pressed);
+    }
+
+    mouse_lx = mouse_ly = 0;
+    mouse_has_sample = false;
+    mouse_last_report_at = timer_read32();
+    scroll_rx = scroll_ry = 0;
+    scroll_last_report_at = timer_read32();
+
+    snapshot_active = false;
+    snapshot_synchronized = false;
+    snapshot_request_in_flight = false;
+    snapshot_ignored = false;
+    snapshot_received_mask = 0;
+    snapshot_analog_received_mask = 0;
+    snapshot_last_request_at = 0;
+    snapshot_request_pending = controller_mode == CONTROLLER_MODE_QMK;
+    controller_mode_acknowledged = false;
+    controller_mode_sync_pending = true;
+    controller_fn_sync_pending = true;
+}
+
 static void controller_process_line(const char *line) {
+    if (strcmp(line, "GET,MODE") == 0 || strcmp(line, "READY,U1") == 0) {
+        controller_handle_u1_ready();
+        return;
+    }
+
+    // ACK is independent of the snapshot state (including its discard mode).
+    const char *expected_ack = controller_mode == CONTROLLER_MODE_XINPUT
+                                   ? "MODE,ACK,XINPUT" : "MODE,ACK,QMK";
+    if (strcmp(line, expected_ack) == 0) {
+        const bool first_ack = !controller_mode_acknowledged;
+        controller_mode_acknowledged = true;
+        controller_mode_last_ack_at = timer_read32();
+        if (first_ack && controller_mode == CONTROLLER_MODE_QMK)
+            snapshot_request_pending = true;
+        return;
+    }
+
+    // Ignore acknowledgements for an obsolete mode after a quick toggle.
+    if (strncmp(line, "MODE,ACK,", 9) == 0) return;
+
     if (snapshot_ignored) {
         if (strcmp(line, "STATE,END") == 0) {
             snapshot_ignored = false;
@@ -425,18 +523,20 @@ static void controller_process_line(const char *line) {
     if (strncmp(line, "ANA,", 4) == 0) {
         if (snapshot_active) {
             controller_snapshot_store_analog(line);
+            return;
         }
-        // Live and snapshot analog values may update mouse and scroll axes.
-        if (controller_mode == CONTROLLER_MODE_QMK &&
-            (snapshot_active || snapshot_synchronized)) {
+        // Invalid or partial snapshots must never move the cursor.
+        if (controller_mode == CONTROLLER_MODE_QMK && snapshot_synchronized) {
             controller_mouse_receive_analog(line);
         }
     }
 }
 
 void controller_uart_init(void) {
-    controller_mode = CONTROLLER_MODE_QMK;
+    controller_mode = CONTROLLER_STARTUP_MODE;
     controller_mode_sync_pending = true;
+    controller_mode_acknowledged = false;
+    controller_mode_last_ack_at = 0;
     controller_mode_last_sync_at = 0;
     controller_fn_last_state = false;
     controller_fn_sync_pending = true;
@@ -458,7 +558,7 @@ void controller_uart_init(void) {
 
     snapshot_active = false;
     snapshot_synchronized = false;
-    snapshot_request_pending = true;
+    snapshot_request_pending = (controller_mode == CONTROLLER_MODE_QMK);
     snapshot_request_in_flight = false;
     snapshot_ignored = false;
     snapshot_ignored_at = 0;
@@ -466,7 +566,30 @@ void controller_uart_init(void) {
     snapshot_received_mask = 0;
     snapshot_analog_received_mask = 0;
 
+    // Hold a defined idle HIGH while the other MCU may still be in reset.
+    // The 32U4 uses PD2/RXD1 and PD3/TXD1.
+#if defined(__AVR_ATmega32U4__)
+    DDRD &= (uint8_t)~_BV(PD2);
+    PORTD |= _BV(PD2);
+    PORTD |= _BV(PD3);
+    DDRD |= _BV(PD3);
+#endif
     uart_init(CONTROLLER_BAUD);
+#if defined(__AVR_ATmega32U4__)
+    // Match U1's 115200 configuration: double-speed, 8N1, UBRR=16
+    // at 16 MHz. Both controllers have the same actual baud rate.
+    _Static_assert(F_CPU == 16000000UL, "Both controllers must use 16 MHz builds");
+    const uint16_t divisor =
+        (F_CPU + 4UL * CONTROLLER_BAUD) / (8UL * CONTROLLER_BAUD) - 1UL;
+    const uint8_t saved_sreg = SREG;
+    cli();
+    UCSR1A = _BV(U2X1);
+    UBRR1H = (uint8_t)(divisor >> 8);
+    UBRR1L = (uint8_t)divisor;
+    UCSR1C = _BV(UCSZ11) | _BV(UCSZ10);
+    UCSR1B &= (uint8_t)~_BV(UCSZ12);
+    SREG = saved_sreg;
+#endif
 }
 
 void controller_uart_set_fn(bool pressed) {
@@ -476,7 +599,7 @@ void controller_uart_set_fn(bool pressed) {
         timer_elapsed32(controller_fn_last_sync_at) < CONTROLLER_FN_SYNC_INTERVAL_MS) {
         return;
     }
-    const char *command = pressed ? "FN,1\r\n" : "FN,0\r\n";
+    const char *command = pressed ? "\nFN,1\r\n" : "\nFN,0\r\n";
     for (const char *p = command; *p != '\0'; p++) {
         uart_write((uint8_t)*p);
     }
@@ -486,8 +609,11 @@ void controller_uart_set_fn(bool pressed) {
 }
 
 void controller_uart_task(void) {
+    const uint32_t sync_interval = controller_mode_acknowledged
+                                     ? CONTROLLER_MODE_SYNC_INTERVAL_MS
+                                     : CONTROLLER_MODE_RETRY_INTERVAL_MS;
     if (controller_mode_sync_pending ||
-        timer_elapsed32(controller_mode_last_sync_at) >= CONTROLLER_MODE_SYNC_INTERVAL_MS) {
+        timer_elapsed32(controller_mode_last_sync_at) >= sync_interval) {
         controller_uart_send_mode();
     }
 
@@ -513,6 +639,17 @@ void controller_uart_task(void) {
         }
     }
 
+    if (controller_mode_acknowledged &&
+        timer_elapsed32(controller_mode_last_ack_at) >= CONTROLLER_MODE_ACK_TIMEOUT_MS) {
+        controller_handle_u1_ready();
+    }
+
+    // A GET,MODE line may have arrived above. Establish the selected mode
+    // before sending a fresh state request in QMK mode.
+    if (controller_mode_sync_pending) {
+        controller_uart_send_mode();
+    }
+
     controller_mouse_task();
 
     if (snapshot_active &&
@@ -530,19 +667,22 @@ void controller_uart_task(void) {
         snapshot_ignored = false;
     }
 
-    if (controller_mode == CONTROLLER_MODE_QMK &&
+    if (controller_mode == CONTROLLER_MODE_QMK && controller_mode_acknowledged &&
         !snapshot_synchronized && !snapshot_active && !snapshot_ignored &&
         (snapshot_request_pending ||
          timer_elapsed32(snapshot_last_request_at) >= CONTROLLER_SNAPSHOT_RETRY_MS)) {
         controller_uart_request_state();
-        snapshot_last_request_at = timer_read32();
-        snapshot_request_pending = false;
-        snapshot_request_in_flight = true;
     }
 }
 
+// Expose the synchronized raw joystick-button state for QMK.
+bool controller_uart_joy_button_pressed(void) {
+    return controller_mode == CONTROLLER_MODE_QMK && snapshot_synchronized &&
+           controller_buttons[CONTROLLER_JOY_BUTTON_INDEX].pressed;
+}
+
 bool controller_uart_key_pressed(uint16_t keycode) {
-    if (controller_mode != CONTROLLER_MODE_QMK) {
+    if (controller_mode != CONTROLLER_MODE_QMK || keycode == KC_NO) {
         return false;
     }
     for (size_t i = 0; i < CONTROLLER_BUTTON_COUNT; i++) {
@@ -554,6 +694,7 @@ bool controller_uart_key_pressed(uint16_t keycode) {
 }
 
 void controller_uart_physical_key_event(uint16_t keycode, bool pressed) {
+    if (keycode == KC_NO) return;
     for (size_t i = 0; i < CONTROLLER_BUTTON_COUNT; i++) {
         controller_button_t *button = &controller_buttons[i];
         if (button->keycode != keycode || button->physical_pressed == pressed) {
@@ -567,6 +708,8 @@ void controller_uart_physical_key_event(uint16_t keycode, bool pressed) {
 }
 
 static void controller_uart_send_mode(void) {
+    // Flush any partially received command after a simultaneous reset.
+    uart_write((uint8_t)'\n');
     const char *command = (controller_mode == CONTROLLER_MODE_XINPUT)
                               ? "MODE,XINPUT\r\n"
                               : "MODE,QMK\r\n";
@@ -614,22 +757,30 @@ void controller_uart_toggle_mode(void) {
     scroll_rx = scroll_ry = 0;
     scroll_last_report_at = timer_read32();
 
-    // Send mode before the next GET,STATE request.
+    // U2 releases the old mode locally immediately. Require U1's ACK
+    // before requesting or accepting a fresh QMK controller state.
+    controller_mode_acknowledged = false;
     controller_mode_sync_pending = true;
     controller_uart_send_mode();
 }
 
 void controller_uart_request_state(void) {
-    static const char request[] = "GET,STATE\r\n";
+    if (!controller_mode_acknowledged || controller_mode != CONTROLLER_MODE_QMK ||
+        snapshot_active || snapshot_ignored)
+        return;
+    static const char request[] = "\nGET,STATE\r\n";
     for (size_t i = 0; i < sizeof(request) - 1; i++) {
         uart_write((uint8_t)request[i]);
     }
+    snapshot_last_request_at = timer_read32();
+    snapshot_request_pending = false;
+    snapshot_request_in_flight = true;
 }
 
 // Fn + Katakana/Hiragana: request U1's Caterina bootloader via UART.
 // This does not reset U2 or flash either controller.
 void controller_uart_request_u1_bootloader(void) {
-    static const char command[] = "BOOT,U1\r\n";
+    static const char command[] = "\nBOOT,U1\r\n";
     for (size_t i = 0; i < sizeof(command) - 1; ++i) {
         uart_write((uint8_t)command[i]);
     }
